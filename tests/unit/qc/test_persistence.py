@@ -157,6 +157,33 @@ class PersistenceQATestCase(unittest.TestCase):
 
         np.testing.assert_equal(expected_mask, output_mask)
 
+    def test_empty_row_after_a_value_does_not_flag_it(self):
+        # Rows dated far later (e.g. a logger with a wrong clock, before the
+        # time shift is applied) that hold no value for this variable must not
+        # make the last real value look constant for years.
+        time_range = pd.DatetimeIndex(
+            [
+                "2026-12-08 08:00",
+                "2026-12-08 09:00",
+                "2026-12-08 10:00",
+                "2056-04-01 00:00",
+                "2056-04-01 01:00",
+            ]
+        )
+        series = pd.Series(index=time_range, data=[-20.3, -19.9, -19.2, np.nan, np.nan])
+
+        output_mask = find_persistent_regions(series, min_repeats=2, max_diff=0.0001)
+
+        np.testing.assert_equal(np.zeros(len(series), dtype=bool), output_mask)
+
+    def test_all_nan_series_is_not_flagged(self):
+        time_range = pd.date_range("2023-01-26", periods=10, freq="h", tz="utc")
+        series = pd.Series(index=time_range, data=np.nan)
+
+        output_mask = find_persistent_regions(series, min_repeats=2, max_diff=0.0001)
+
+        self.assertFalse(output_mask.any())
+
     def test_get_duration_consecutive_true(self):
         delta_time_hours = np.random.random(24) * 2
         time_range = pd.to_datetime("2023-01-25") + pd.to_timedelta(
@@ -172,7 +199,7 @@ class PersistenceQATestCase(unittest.TestCase):
         duration_consecutive_true = persistence.get_duration_consecutive_true(series)
 
         self.assertTrue(
-            np.isnan(duration_consecutive_true[0]), "The first index should be ignored"
+            np.isnan(duration_consecutive_true.iloc[0]), "The first index should be ignored"
         )
         np.testing.assert_almost_equal(
             duration_consecutive_true.iloc[1],
