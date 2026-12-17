@@ -132,7 +132,7 @@ def prepare_and_write(
     else:
         if time in {"1D", "MS"}:
             # removing instantaneous values from daily and monthly files
-            drop = ['p_i','t_i','rh_i','rh_i_wrt_ice_or_water','wspd_i','wdir_i','wspd_x_i','wspd_y_i']
+            drop = ['p_i','t_i','rh_i','rh_i_cor','rh_i_wrt_ice_or_water','rh_i_wrt_ice_or_water_cor','wspd_i','wdir_i','wspd_x_i','wspd_y_i']
             col_names[:] = [v for v in col_names if v not in drop]
 
         out_csv = output_dir / f"{name}_{suffix_map[time]}.csv"

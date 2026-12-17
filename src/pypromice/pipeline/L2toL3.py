@@ -106,7 +106,7 @@ def toL3(L2,
         # Calculate specific humidity
         q_h_u = humidity.calculate_specific_humidity(ds["t_u"],
                                                      ds["p_u"],
-                                                     ds["rh_u_wrt_ice_or_water"])
+                                                     ds["rh_u_wrt_ice_or_water_cor"])
 
         if ('wspd_u' in ds.keys()) and \
             ('t_surf' in ds.keys()) and \
@@ -142,7 +142,7 @@ def toL3(L2,
             # Calculate specific humidity
             q_h_l = humidity.calculate_specific_humidity(ds["t_l"],
                                                          ds["p_l"],
-                                                         ds["rh_l_wrt_ice_or_water"])
+                                                         ds["rh_l_wrt_ice_or_water_cor"])
 
             if ('wspd_l' in ds.keys()) and \
                 ('t_surf' in ds.keys()) and \
