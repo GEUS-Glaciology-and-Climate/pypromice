@@ -3,6 +3,7 @@ import json
 import logging, os, sys, toml
 from argparse import ArgumentParser
 
+from pypromice.core.qc.common import finalize_qc, has_qc_flags
 from pypromice.io.ingest.git import get_commit_hash_and_check_dirty
 from pypromice.core.variables import surface_height
 
@@ -242,6 +243,13 @@ def loadArr(infile, isNead):
             if ds[varname].encoding != {}:
                 ds[varname].encoding = {}
 
+        # Station L3 files may carry "<var>_qc" QC flag variables (and the raw
+        # values of flagged samples). The site-level products joined here are
+        # resampled only, so the flags are applied and dropped on load: flagged
+        # samples are removed, exactly as when no flag variables exist.
+        if has_qc_flags(ds):
+            ds = finalize_qc(ds)
+
     try:
         name = ds.attrs["station_name"]
     except:
@@ -251,17 +259,83 @@ def loadArr(infile, isNead):
     return ds, name
 
 
+ALIGNMENT_WINDOW_YEARS = 5
+ALIGNMENT_MIN_RATE_PAIRS = 60
+ALIGNMENT_MAX_ABS_RATE = 5.0  # m/yr, larger rates are considered spurious
+_YEAR = pd.Timedelta(days=365.25)
+
+
+def estimate_annual_rate(daily, min_pairs=ALIGNMENT_MIN_RATE_PAIRS,
+                         max_abs_rate=ALIGNMENT_MAX_ABS_RATE):
+    """Annual rate of change (m/yr) of a surface height series.
+
+    The rate is the median of the differences between each daily value and the
+    value one year earlier. Comparing the same time of year makes it
+    independent of the seasonal snow cycle, which a linear fit over a series
+    that is shorter than a few years would mistake for a trend.
+
+    Parameters
+    ----------
+    daily : pandas.Series
+        Daily surface height without missing values, with a DatetimeIndex.
+    min_pairs : int
+        Minimum number of days having a value one year earlier.
+    max_abs_rate : float
+        Rates larger than this (in absolute value) are rejected.
+
+    Returns
+    -------
+    float or None
+        The rate, or None if it cannot be reliably estimated.
+    """
+    if len(daily) == 0:
+        return None
+    one_year_earlier = daily.copy()
+    one_year_earlier.index = one_year_earlier.index + _YEAR
+    one_year_earlier = one_year_earlier.reindex(
+        daily.index, method="nearest", tolerance=pd.Timedelta("1D")
+    )
+    differences = (daily - one_year_earlier).dropna()
+    if len(differences) < min_pairs:
+        return None
+    rate = float(differences.median())
+    if abs(rate) > max_abs_rate:
+        return None
+    return rate
+
+
+def seasonal_expectation(daily, t, annual_rate, half_window="7D"):
+    """Expected surface height at time ``t``, from the same time of year in the
+    previous years of ``daily`` and corrected with ``annual_rate``.
+
+    Returns None if ``daily`` has no data around ``t`` in any previous year.
+    """
+    values = []
+    for k in range(1, ALIGNMENT_WINDOW_YEARS + 1):
+        t_k = t - k * _YEAR
+        window = daily.loc[t_k - pd.Timedelta(half_window):t_k + pd.Timedelta(half_window)]
+        if len(window) >= 3:
+            values.append(window.median() + annual_rate * k)
+    if len(values) == 0:
+        return None
+    return float(np.median(values))
+
+
 def align_surface_heights(data_series_new, data_series_old):
     """
     Align two surface height time series based on the gap between their end and
     start.
 
-    If the gap between the end of `data_series_old` and the start of `data_series_new`
-    is less than a week, the function aligns them based on the median value of
-    the last week of `data_series_old` and the first week of `data_series_new`.
-    If the gap is larger than a week, it aligns them using a linear fit. If
-    there is overlap, the function uses the overlapping period to adjust the
-    newer time series.
+    If there is overlap, the function uses the overlapping period to adjust the
+    newer time series. If the gap between the end of `data_series_old` and the
+    start of `data_series_new` is less than a week, the function aligns them
+    based on the median value of the last week of `data_series_old` and the
+    first week of `data_series_new`. If the gap is larger than a week, the
+    older series is extended to the start of the newer one using its annual
+    rate of change (see `estimate_annual_rate`) and its values at the same time
+    of year in the previous years (see `seasonal_expectation`). If the older
+    series is too short to estimate the rate, the two series are assumed to be
+    continuous.
 
     Parameters
     ----------
@@ -313,25 +387,44 @@ def align_surface_heights(data_series_new, data_series_old):
         # Align based on the median values
         data_series_new = data_series_new - first_week_new + last_week_old
     else:
-        data_series_old_last_5_years = data_series_old.loc[
-            last_old_idx - pd.Timedelta(days=5 * 365):last_old_idx
+        # the gap is longer than a week: the older series is extended up to the
+        # start of the newer one with its annual rate of change, applied to the
+        # value it had at the same time of year in the previous years
+        first_week_new = data_series_new[
+            first_new_idx : first_new_idx + pd.Timedelta(weeks=1)
         ].dropna()
+        daily_old = (
+            data_series_old.loc[last_old_idx - ALIGNMENT_WINDOW_YEARS * _YEAR:last_old_idx]
+            .resample("D").mean().dropna()
+        )
+        annual_rate = estimate_annual_rate(daily_old)
+        expected_old_at_first_new = None
+        if annual_rate is not None:
+            expected_old_at_first_new = seasonal_expectation(
+                daily_old, first_week_new.index[len(first_week_new) // 2], annual_rate,
+            )
 
-        x_old = (
-                    data_series_old_last_5_years.index - last_old_idx
-                ).total_seconds() / 86400
-        y_old = data_series_old_last_5_years.values
-
-        fit = np.polyfit(x_old, y_old, 1)
-        fit_fn = np.poly1d(fit)
-
-        x_first_new = (first_new_idx - last_old_idx).total_seconds() / 86400
-        expected_old_at_first_new = fit_fn(x_first_new)
+        if expected_old_at_first_new is not None:
+            logger.info(
+                "Aligning over a gap of %s with an annual rate of %.2f m/yr",
+                first_new_idx - last_old_idx, annual_rate,
+            )
+        else:
+            # not enough older data to separate the annual trend from the
+            # seasonal cycle: assuming continuity is safer than extrapolating
+            logger.warning(
+                "No reliable annual rate of surface height change from the older "
+                "series: aligning across a gap of %s assuming continuity",
+                first_new_idx - last_old_idx,
+            )
+            expected_old_at_first_new = data_series_old[
+                last_old_idx - pd.Timedelta(weeks=1) : last_old_idx
+            ].median()
 
         data_series_new = (
             data_series_new
             + expected_old_at_first_new
-            - data_series_new.loc[first_new_idx]
+            - first_week_new.median()
         )
 
     return data_series_new
@@ -447,6 +540,13 @@ def get_valid_time_block(station_info: dict, filepath: str, isNead: bool,
     variables contains valid data. A new block is created when all tested
     variables are simultaneously missing for longer than `min_gap`.
 
+    The tested variables only decide where blocks split. Rows before the first
+    block and after the last block that still hold data in any variable (e.g.
+    the latest transmission: a half-empty row with only instantaneous values,
+    since the averages of the running hour do not exist yet) are returned as
+    extra blocks flagged `is_edge`, which `resolve_block_overlap` only uses
+    where no regular block of any station covers the time.
+
     Args:
         station_info (dict): Station configuration dictionary containing station
             metadata, including `stid`.
@@ -504,7 +604,30 @@ def get_valid_time_block(station_info: dict, filepath: str, isNead: bool,
             "start_time": np.datetime64(seg_start),
             "end_time": np.datetime64(seg_end),
             "dataset": ds_seg,
+            # Full station dataset, kept only so resolve_block_overlap can
+            # recover non-tested variables (e.g. gps/boom/thermistor data)
+            # that fall inside a tested_vars gap between two blocks of this
+            # *same* station -- never used for cross-station gap-filling.
+            # Stripped out again before this leaves build_station_data_blocks.
+            "station_dataset": ds,
         })
+
+    # Rows with data in any variable before the first / after the last block
+    notnull = ds.to_array().notnull()
+    any_valid = notnull.any([d for d in notnull.dims if d != "time"]).values
+    t_any = time_index[any_valid]
+    for start, end in ((t_any[0], blocks[0]["start_time"]),
+                       (blocks[-1]["end_time"], t_any[-1])):
+        start, end = pd.Timestamp(start), pd.Timestamp(end)
+        if end > start:
+            blocks.append({
+                **station_info,
+                "start_time": np.datetime64(start),
+                "end_time": np.datetime64(end),
+                "dataset": ds.sel(time=slice(start, end)),
+                "station_dataset": ds,
+                "is_edge": True,
+            })
 
     return blocks
 
@@ -516,7 +639,12 @@ def resolve_block_overlap(blocks: list) -> list:
     When multiple stations cover the same period, data from the newer station
     are given priority. Older station data are retained where the newer station
     has no valid data. Neighboring resolved blocks belonging to the same station
-    are merged again.
+    are merged again; if a temporal gap remains between them (e.g. the two
+    blocks straddle a tested_vars-only outage), it is backfilled from that
+    same station's own dataset (via the optional "station_dataset" key each
+    block may carry) so that variables which kept reporting through the gap
+    are not silently dropped, even though the gap itself was excluded from
+    both blocks based only on tested_vars.
 
     Station priority is resolved with a fail-safe cascade, so the choice stays
     deterministic even when stations start reporting at the exact same time:
@@ -541,11 +669,13 @@ def resolve_block_overlap(blocks: list) -> list:
 
     # Determine station priority independently of individual valid sub-blocks.
     # A station whose overall record starts later is considered newer.
+    # Edge blocks (extra rows around a station's record) must not influence it.
     station_start = {
         stid: min(
-            b["start_time"] for b in blocks if b["stid"] == stid
+            b["start_time"] for b in blocks
+            if b["stid"] == stid and not b.get("is_edge", False)
         )
-        for stid in {b["stid"] for b in blocks}
+        for stid in {b["stid"] for b in blocks if not b.get("is_edge", False)}
     }
 
     # Preserve the order stations were listed in, as the last-resort tiebreak.
@@ -556,6 +686,10 @@ def resolve_block_overlap(blocks: list) -> list:
     def station_priority(stid):
         has_priority_marker = "v3" in stid or "_O" in stid
         return (station_start[stid], has_priority_marker, -stid_order[stid])
+
+    def block_priority(b):
+        # edge blocks only ever fill time that no regular block covers
+        return (not b.get("is_edge", False), station_priority(b["stid"]))
 
     blocks = sorted(blocks, key=lambda b: b["start_time"])
 
@@ -584,10 +718,7 @@ def resolve_block_overlap(blocks: list) -> list:
 
         # Prefer the newer station, rather than the block whose current
         # valid run happened to start most recently.
-        chosen = max(
-            covering,
-            key=lambda b: station_priority(b["stid"]),
-        )
+        chosen = max(covering, key=block_priority)
 
         ds_seg = chosen["dataset"].sel(time=slice(seg_start, seg_end))
 
@@ -613,18 +744,34 @@ def resolve_block_overlap(blocks: list) -> list:
         if merged_blocks and merged_blocks[-1]["stid"] == block["stid"]:
             previous = merged_blocks[-1]
 
-            ds = xr.concat(
-                [previous["dataset"], block["dataset"]],
-                dim="time",
-            )
+            pieces = [previous["dataset"]]
 
-            # Remove duplicated boundary timestamp introduced by inclusive slicing.
+            # If there's a temporal gap between these two same-station blocks
+            # (they straddle a tested_vars-only outage), backfill it from
+            # that station's own dataset: other variables may well have kept
+            # reporting through the gap, and since this is the same
+            # instrument there is no cross-station priority question here.
+            full_ds = block.get("station_dataset", previous.get("station_dataset"))
+            gap_start = pd.to_datetime(previous["end_time"])
+            gap_end = pd.to_datetime(block["start_time"])
+            if full_ds is not None and gap_end > gap_start:
+                gap_ds = full_ds.sel(time=slice(gap_start, gap_end))
+                if gap_ds.time.size > 0:
+                    pieces.append(gap_ds)
+
+            pieces.append(block["dataset"])
+
+            ds = xr.concat(pieces, dim="time")
+
+            # Remove duplicated boundary timestamps introduced by inclusive slicing.
             ds = ds.isel(
                 time=~pd.Index(ds.time.values).duplicated()
             )
 
             previous["dataset"] = ds
             previous["end_time"] = block["end_time"]
+            if "station_dataset" in block:
+                previous["station_dataset"] = block["station_dataset"]
 
         else:
             merged_blocks.append(block)
@@ -681,7 +828,15 @@ def build_station_data_blocks(config_folder: str, target_station_site: str,
         t1 = pd.to_datetime(b["end_time"]).strftime("%Y-%m-%d")
         logger.info(f"  {b['stid']:10s}  {t0}  ->  {t1}")
 
-    return [(b["dataset"], {k: v for k, v in b.items() if k != "dataset"}) for b in blocks]
+    # "station_dataset" is internal bookkeeping for resolve_block_overlap's
+    # same-station gap-fill; it must not leak into the station metadata dict
+    # returned here (a whole xarray.Dataset has no business riding along in
+    # station_info downstream).
+    return [
+        (b["dataset"], {k: v for k, v in b.items()
+                        if k not in ("dataset", "station_dataset", "is_edge")})
+        for b in blocks
+    ]
 
 
 def join_l3(config_folder, site, folder_l3, folder_gcnet,

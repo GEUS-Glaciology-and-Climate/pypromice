@@ -9,14 +9,45 @@ from sklearn.linear_model import LinearRegression
 from pathlib import Path
 import logging
 
+from pypromice.core.qc.common import finalize_qc, has_qc_flags
 from pypromice.core.variables import humidity, surface_height, subsurface_temperature
 
 logger = logging.getLogger(__name__)
 
+def _restore_qc_flags(ds, flagged_l2, passthrough, keep_flagged_data):
+    """Re-attach the L2 "<var>_qc" flag variables to the processed L3 dataset.
+
+    Only variables that went through L3 processing unchanged get their flag
+    back (and, with keep_flagged_data, the original values of their flagged
+    samples). Variables that L3 processing recomputed or modified have no
+    meaningful L2 flag and are left as computed from the cleaned data.
+    """
+    if not ds["time"].equals(flagged_l2["time"]):
+        logger.warning("Time axis changed during L3 processing, QC flags not carried to L3")
+        return ds
+    for q in [v for v in flagged_l2.data_vars if v.endswith("_qc")]:
+        v = q[:-3]
+        if v not in ds or v not in passthrough:
+            continue
+        try:
+            unchanged = np.array_equal(ds[v].values, passthrough[v], equal_nan=True)
+        except TypeError:
+            unchanged = np.array_equal(ds[v].values, passthrough[v])
+        if not unchanged:
+            logger.debug("%s modified by L3 processing, its QC flag is not carried to L3" % v)
+            continue
+        ds[q] = flagged_l2[q]
+        if keep_flagged_data:
+            ds[v] = flagged_l2[v]
+    return ds
+
+
 def toL3(L2,
          data_adjustments_dir: Path,
          station_config={},
-         T_0=273.15):
+         T_0=273.15,
+         keep_flagged_data: bool = False,
+         keep_qc_flags: bool = False):
     '''Process one Level 2 (L2) product to Level 3 (L3) meaning calculating all
     derived variables:
         - Turbulent fluxes
@@ -34,7 +65,29 @@ def toL3(L2,
         string maintenance date for the thermistors depth)
     T_0 : int
         Freezing point temperature. Default is 273.15.
+    keep_flagged_data : bool
+        Only relevant if L2 carries "<var>_qc" QC flag variables. If True, the
+        original values of flagged samples are kept in the variables that L3
+        passes through unchanged, together with their "<var>_qc". Derived L3
+        variables are always computed from the cleaned data. Default False.
+    keep_qc_flags : bool
+        Only used when keep_flagged_data is False. If True, the "<var>_qc"
+        flag variables of the unchanged passed-through variables are kept
+        while flagged samples stay removed. Default False.
+
+    With neither switch (default), the L2 flags are applied (flagged samples
+    removed) and no "<var>_qc" variable is returned.
     '''
+    flagged_l2 = None
+    passthrough = {}
+    if has_qc_flags(L2):
+        flagged_l2 = L2
+        L2 = finalize_qc(L2)   # cleaned values, flag variables dropped
+        if keep_flagged_data or keep_qc_flags:
+            passthrough = {v[:-3]: L2[v[:-3]].values.copy()
+                           for v in flagged_l2.data_vars
+                           if v.endswith("_qc") and v[:-3] in L2}
+
     ds = L2
     ds.attrs['level'] = 'L3'
 
@@ -162,6 +215,9 @@ def toL3(L2,
     else:
         logger.error('No project info in station_config. Using \"ice sheet\".')
         ds.attrs['location_type'] = "ice sheet"
+
+    if flagged_l2 is not None and (keep_flagged_data or keep_qc_flags):
+        ds = _restore_qc_flags(ds, flagged_l2, passthrough, keep_flagged_data)
 
     return ds
 
@@ -339,17 +395,23 @@ def calculate_turbulent_heat_fluxes(T_0, T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h
     LHF_h : xarray.DataArray
         Latent heat flux
     '''
+    # The calculation is elementwise, so it runs on numpy arrays: boolean-mask
+    # indexing of xarray objects is much slower in the iterations below
+    T_h_da = T_h
+    T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h = (
+        np.asarray(x) for x in (T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h))
+
     rho_atm = 100 * p_h / R_d / (T_h + T_0)                              # Calculate atmospheric density
     nu = calculate_viscosity(T_h, T_0, rho_atm)                                     # Calculate kinematic viscosity
 
-    SHF_h = xr.zeros_like(T_h)                                                 # Create empty xarrays
-    LHF_h = xr.zeros_like(T_h)
-    L = xr.full_like(T_h, 1E5)
+    SHF_h = np.zeros_like(T_h)                                                 # Create empty arrays
+    LHF_h = np.zeros_like(T_h)
+    L = np.full_like(T_h, 1E5)
 
-    u_star = kappa * WS_h.where(WS_h>0) / np.log(z_WS / z_0)                                 # Rough surfaces, from Smeets & Van den Broeke 2008
+    u_star = kappa * np.where(WS_h>0, WS_h, np.nan) / np.log(z_WS / z_0)                                 # Rough surfaces, from Smeets & Van den Broeke 2008
     Re = u_star * z_0 / nu
     z_0h = u_star
-    z_0h = xr.where(WS_h <= 0,
+    z_0h = np.where(WS_h <= 0,
                     1e-10,
                     z_0* np.exp(1.5 - 0.2 * np.log(Re) - 0.11 * np.log(Re)**2))
     es_ice_surf = 10**(-9.09718
@@ -374,7 +436,7 @@ def calculate_turbulent_heat_fluxes(T_0, T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h
 
         # If n_elements(where(z_0h[stable] < 1e-6)) get 1 then
         # z_0h[stable[where(z_0h[stable] < 1e-6)]] = 1e-6
-        z_0h[stable][z_0h[stable] < 1E-6] == 1E-6
+        z_0h[stable & (z_0h < 1E-6)] = 1E-6
         th_star = kappa \
             * (theta[stable] - Tsurf_h[stable]) \
             / (np.log(z_T[stable] / z_0h[stable]) - psi_h2 + psi_h1)
@@ -390,11 +452,11 @@ def calculate_turbulent_heat_fluxes(T_0, T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h
         L_dif = np.abs((L_prev-L[stable])/L_prev)
 
         # If n_elements(where(L_dif > L_dif_max)) eq 1 then break
-        if np.all(L_dif <= L_dif_max):
+        if not np.any(L_dif > L_dif_max):
             break
 
     # Calculate unstable stratification
-    if len(unstable) > 0:
+    if unstable.any():
         for i in np.arange(0,21):
             x1  = (1-gamma*z_0           /L[unstable])**0.25
             x2  = (1-gamma*z_WS[unstable]/L[unstable])**0.25
@@ -411,7 +473,7 @@ def calculate_turbulent_heat_fluxes(T_0, T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h
 
             # If n_elements(where(z_0h[unstable] < 1e-6)) > 1 then
             # z_0h[unstable[where(z_0h[unstable] < 1e-6)]] = 1e-6
-            z_0h[stable][z_0h[stable] < 1E-6] == 1E-6
+            z_0h[unstable & (z_0h < 1E-6)] = 1E-6
             th_star = kappa * (theta[unstable] - Tsurf_h[unstable]) \
                 / (np.log(z_T[unstable] / z_0h[unstable]) - psi_h2 + psi_h1)
             q_star  = kappa * (q_h[unstable] - q_surf[unstable]) \
@@ -425,14 +487,19 @@ def calculate_turbulent_heat_fluxes(T_0, T_h, Tsurf_h, WS_h, z_WS, z_T, q_h, p_h
             L_dif = abs((L_prev-L[unstable])/L_prev)
 
             # If n_elements(where(L_dif > L_dif_max)) eq 1 then break
-            if np.all(L_dif <= L_dif_max):
+            if not np.any(L_dif > L_dif_max):
                 break
 
     HF_nan = np.isnan(p_h) | np.isnan(T_h) | np.isnan(Tsurf_h) \
         | np.isnan(q_h) | np.isnan(WS_h) | np.isnan(z_T)
     SHF_h[HF_nan] = np.nan
     LHF_h[HF_nan] = np.nan
-    return SHF_h, LHF_h
+
+    SHF_da = xr.zeros_like(T_h_da)
+    LHF_da = xr.zeros_like(T_h_da)
+    SHF_da.values = SHF_h
+    LHF_da.values = LHF_h
+    return SHF_da, LHF_da
 
 def calculate_viscosity(T_h, T_0, rho_atm):
     '''Calculate kinematic viscosity of air

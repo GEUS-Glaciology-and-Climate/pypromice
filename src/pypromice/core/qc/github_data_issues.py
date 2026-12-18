@@ -5,11 +5,17 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from pypromice.core.qc.common import flag_qc
+
 __all__ = [
     'flagNAN',
     'adjustTime',
     'adjustData',
+    'get_dynamic_adjust_after',
 ]
+
+# adjust_function values that are not applied by adjustData
+DYNAMIC_ADJUST_AFTER = "dynamic_adjust_after"
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +34,8 @@ def flagNAN(ds_in, flag_dir):
     Returns
     -------
     ds : xr.Dataset
-        Level 0 data with flagged data
+        Level 0 data with manually-flagged data flagged "MANUAL" in
+        "<var>_qc" (data itself is unchanged; use finalize_qc to remove it)
     '''
     ds = ds_in.copy(deep=True)
     df = None
@@ -48,11 +55,13 @@ def flagNAN(ds_in, flag_dir):
                     varlist = list(ds.keys())
                 elif '*' in avar:
                     # Reads as regex if contains "*" and other characters (e.g. 't_i_.*($)')
-                    varlist = pd.DataFrame(columns = list(ds.keys())).filter(regex=(avar)).columns
+                    varlist = list(pd.DataFrame(columns = list(ds.keys())).filter(regex=(avar)).columns)
                 else:
                     varlist = avar.split()
 
-                if 'time' in varlist: varlist.remove("time")
+                # Never flag the time coordinate or QC companion variables
+                # themselves (relevant for the "*"/regex expansions above)
+                varlist = [v for v in varlist if (v != 'time') and (not v.endswith('_qc'))]
 
                 # Set to all times if times are "n/a"
                 if pd.isnull(t0):
@@ -63,7 +72,8 @@ def flagNAN(ds_in, flag_dir):
                 for v in varlist:
                     if v in list(ds.keys()):
                         logger.debug(f'---> flagging {t0} {t1} {v}')
-                        ds[v] = ds[v].where((ds['time'] < t0) | (ds['time'] > t1))
+                        mask = (ds['time'] >= t0) & (ds['time'] <= t1)
+                        ds = flag_qc(ds, v, "MANUAL", mask=mask)
                     else:
                         logger.debug(f'---> could not flag {v} not in dataset')
 
@@ -94,7 +104,7 @@ def adjustTime(ds, adj_dir, var_list=[], skip_var=[]):
 
 
         if "time_shift" in adj_info.adjust_function.values:
-            time_shifts = adj_info.loc[adj_info.adjust_function == "time_shift", :]
+            time_shifts = adj_info.loc[adj_info.adjust_function == "time_shift", :].copy()
             # if t1 is left empty, then adjustment is applied until the end of the file
             time_shifts.loc[time_shifts.t1.isnull(), "t1"] = pd.to_datetime(ds_out.time.values[-1]).isoformat()
             time_shifts.t0 = pd.to_datetime(time_shifts.t0).dt.tz_localize(None)
@@ -150,8 +160,8 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
     adj_info = _getDF(os.path.join(adj_dir, ds.attrs["station_id"] + ".csv"))
 
     if isinstance(adj_info, pd.DataFrame):
-        # removing potential time shifts from the adjustment list
-        adj_info = adj_info.loc[adj_info.adjust_function != "time_shift", :]
+        adj_info = adj_info.loc[~adj_info.adjust_function.isin(
+            ["time_shift", DYNAMIC_ADJUST_AFTER]), :].copy()
 
         # making sure that t0 and t1 columns are object dtype then replaceing nan with None
         adj_info[['t0','t1']] = adj_info[['t0','t1']].astype(object)
@@ -159,11 +169,14 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
         adj_info.loc[adj_info.t0.isnull()|(adj_info.t0==''), "t0"] = None
 
         # if "*" is in the variable name then we interpret it as regex
+        # (excluding "<var>_qc" companions: they must never be adjusted like
+        # a physical variable, even if the regex would otherwise match them)
+        adjustable_vars = [v for v in ds.keys() if not v.endswith('_qc')]
         selec = adj_info['variable'].str.contains(r'\*') & (adj_info['variable'] != "*")
         for ind in adj_info.loc[selec, :].index:
             line_template = adj_info.loc[ind, :].copy()
             regex = adj_info.loc[ind, 'variable']
-            for var in pd.DataFrame(columns = list(ds.keys())).filter(regex=regex).columns:
+            for var in pd.DataFrame(columns = adjustable_vars).filter(regex=regex).columns:
                 line_template.variable = var
                 line_template.name = adj_info.index.max() + 1
                 adj_info = pd.concat((adj_info, line_template.to_frame().transpose()),axis=0)
@@ -302,6 +315,44 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
                 flagged = ds_out[var].isnull() & ds[var].notnull()
                 ds_out[dep] = ds_out[dep].where(~flagged)
     return ds_out
+
+
+def get_dynamic_adjust_after(adj_dir, station_id):
+    '''Read the time after which the surface height is adjusted automatically.
+
+    The adjustment file of a station can contain a row with the function
+    "dynamic_adjust_after" (e.g. on variable z_surf_combined). Its t0 is the
+    time T up to which the surface height has been reviewed: the adjustments
+    needed before T are expected to be listed in the file, and only the
+    adjustments starting at or after T are left to the automated procedure.
+    The row itself is not applied by adjustData.
+
+    Parameters
+    ----------
+    adj_dir : str or pathlib.Path
+        File directory where .csv adjustment files can be found
+    station_id : str
+        Station ID, the adjustment file is <station_id>.csv
+
+    Returns
+    -------
+    pandas.Timestamp or None
+        Time T (timezone naive) or None if the station has no such row, in
+        which case the surface height is adjusted automatically over the
+        whole record. If there are several rows, the latest is used.
+    '''
+    adj_info = _getDF(os.path.join(adj_dir, station_id + ".csv"))
+    if not isinstance(adj_info, pd.DataFrame):
+        return None
+
+    rows = adj_info.loc[adj_info.adjust_function == DYNAMIC_ADJUST_AFTER, :]
+    t0 = pd.to_datetime(rows.t0, utc=True).dt.tz_localize(None).dropna()
+    if len(t0) == 0:
+        return None
+    if len(t0) > 1:
+        logger.warning(f'{station_id}: several {DYNAMIC_ADJUST_AFTER} rows, '
+                       f'using the latest ({t0.max()})')
+    return t0.max()
 
 
 def _getDF(flag_file):

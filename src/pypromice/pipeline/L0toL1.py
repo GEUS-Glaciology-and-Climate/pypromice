@@ -206,7 +206,8 @@ def toL1(L0: xr.DataArray,
         ds["t_l_interp"] = air_temperature.clip_and_interpolate(ds["t_l"], tl_lo, tl_hi)
         ds["z_boom_cor_l"] = station_boom_height.adjust(ds["z_boom_l"], ds["t_l_interp"])
 
-    # Clip values and remove redundant attribute information
+    # Clip values (out-of-limits samples are flagged on "<var>_qc", not
+    # removed) and remove redundant attribute information
     ds = clip_values(ds, vars_df)
     for key in ['hygroclip_t_offset', 'dsr_eng_coef', 'usr_eng_coef',
           'dlr_eng_coef', 'ulr_eng_coef', 'wind_u_coef','wind_l_coef',

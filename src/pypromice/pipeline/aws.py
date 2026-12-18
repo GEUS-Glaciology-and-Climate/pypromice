@@ -16,6 +16,7 @@ from importlib import metadata
 
 
 import pypromice.resources
+from pypromice.core.qc.common import combine_first_qc
 from pypromice.pipeline.L0toL1 import toL1
 from pypromice.pipeline.L1toL2 import toL2
 from pypromice.pipeline.L2toL3 import toL3
@@ -155,10 +156,12 @@ class AWS(object):
         self.L1 = [toL1(item, self.vars, self.magdec_coef) for item in self.L0]
 
         # Merge Level 1 datasets
-        self.L1A = reduce(xr.Dataset.combine_first, reversed(self.L1))
+        self.L1A = reduce(combine_first_qc, reversed(self.L1))
         self.L1A.attrs["format"] = self.format
 
-    def getL2(self):
+    def getL2(self,
+              keep_flagged_data: bool = False,
+              keep_qc_flags: bool = False):
         """Perform L1 to L2 data processing"""
         logger.info("Level 2 processing...")
 
@@ -168,10 +171,17 @@ class AWS(object):
             vars_df=self.vars,
             data_flags_dir=self.data_issues_repository / "flags",
             data_adjustments_dir=self.data_issues_repository / "adjustments",
+            keep_flagged_data=keep_flagged_data,
+            keep_qc_flags=keep_qc_flags,
         )
 
-    def getL3(self):
+    def getL3(self,
+              keep_flagged_data: bool = False,
+              keep_qc_flags: bool = False):
         """Perform L2 to L3 data processing, including resampling and metadata
         and attribute population"""
         logger.info("Level 3 processing...")
-        self.L3 = toL3(self.L2, data_adjustments_dir=self.data_issues_repository / "adjustments")
+        self.L3 = toL3(self.L2,
+                       data_adjustments_dir=self.data_issues_repository / "adjustments",
+                       keep_flagged_data=keep_flagged_data,
+                       keep_qc_flags=keep_qc_flags)

@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 import logging, sys, os, unittest
 import pandas as pd
+import numpy as np
 import xarray as xr
 from argparse import ArgumentParser
+from pypromice.core.qc.common import combine_first_qc, finalize_qc, has_qc_flags
 from pypromice.io.write import prepare_and_write
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,15 @@ def parse_arguments_join():
     			 help='Path to variables look-up table .csv file for variable name retained'''),
     parser.add_argument('-m', '--metadata', default=None, type=str, required=False,
     			 help='Path to metadata table .csv file for metadata information'''),
+    parser.add_argument('--keep_flagged_data', action='store_true',
+                        help='Keep the original values of QC-flagged samples '
+                             'and write the "<var>_qc" flag variables in the '
+                             'mixed-resolution file (default: flagged data '
+                             'removed, no flag variables)')
+    parser.add_argument('--write_qc_flags', action='store_true',
+                        help='Write the "<var>_qc" flag variables in the '
+                             'mixed-resolution file while still removing '
+                             'flagged data (default: no flag variables)')
     args = parser.parse_args()
     return args
 
@@ -46,7 +57,20 @@ def loadArr(infile):
     logger.info(f'{name} array loaded from {infile}')
     return ds, name
 
-def join_l2(file1,file2,outpath,variables,metadata) -> xr.Dataset:
+def join_l2(file1,file2,outpath,variables,metadata,
+            keep_flagged_data: bool = False,
+            write_qc_flags: bool = False) -> xr.Dataset:
+    """Merge two L2 files (file1 preferred, file2 fills gaps) and write them.
+
+    By default, as before QC flags were introduced, flagged samples are
+    removed and no "<var>_qc" variable is written. If the input files carry
+    "<var>_qc" flag variables:
+      * keep_flagged_data=True keeps the original values of flagged samples
+        and writes the flags (in the mixed-resolution file);
+      * write_qc_flags=True writes the flags but still removes the flagged
+        values.
+    Resampled (hourly) output never carries flags and is always clean.
+    """
     logging.basicConfig(
         format="%(asctime)s; %(levelname)s; %(name)s; %(message)s",
         level=logging.INFO,
@@ -65,19 +89,26 @@ def join_l2(file1,file2,outpath,variables,metadata) -> xr.Dataset:
             	# Merge arrays
             logger.info(f'Combining {file1} with {file2}...')
             name = n1
-            all_ds = ds1.combine_first(ds2)
+            all_ds = combine_first_qc(ds1, ds2)
 
             # combine_first works terrible for accumulated values
             # we rather combine semi-accumulated precipitation in block
             for var in ['precip_u', 'precip_l']:
                 if hasattr(all_ds, var):
                     if all_ds[var].notnull().any():
-                        tx_data_no_overlap =(ds2[var]
-                                             .sel(time=slice(ds1.time.values[-1], ds2.time.values[-1]))
-                                             .isel(time=slice(1, None))) # this line prevents redundant timestamps
-                        all_ds[var] = xr.concat(
-                                        [ds1[var], tx_data_no_overlap], dim='time'
-                                    ).sortby('time')
+                        # the precipitation flags follow the same blocks
+                        for item in [var, f"{var}_qc"]:
+                            if item not in all_ds:
+                                continue
+                            part1 = ds1[item] if item in ds1 else xr.zeros_like(ds1[var], dtype="int8")
+                            part2 = ds2[item] if item in ds2 else xr.zeros_like(ds2[var], dtype="int8")
+                            tx_data_no_overlap = (part2
+                                                  .sel(time=slice(ds1.time.values[-1], ds2.time.values[-1]))
+                                                  .isel(time=slice(1, None))) # this line prevents redundant timestamps
+                            joined = xr.concat([part1, tx_data_no_overlap], dim='time').sortby('time')
+                            if item.endswith("_qc"):
+                                joined = joined.reindex(time=all_ds.time, fill_value=0)
+                            all_ds[item] = joined
         else:
             logger.info(f'Mismatched station names {n1}, {n2}')
             exit()
@@ -98,9 +129,17 @@ def join_l2(file1,file2,outpath,variables,metadata) -> xr.Dataset:
 
     all_ds.attrs['format'] = 'merged RAW and TX'
 
+    # Applying the QC flags carried by the input files (if any). Without
+    # either switch, flagged samples are removed and flag variables dropped.
+    if has_qc_flags(all_ds):
+        all_ds = finalize_qc(all_ds,
+                             keep_flagged_data=keep_flagged_data,
+                             keep_qc_flags=write_qc_flags)
+
     # Writing the mixed temporal resolution file
-    prepare_and_write(all_ds, outpath, variables, metadata, 'mixed', resample = False)
-    # Writing the resampled hourly file
+    prepare_and_write(all_ds, outpath, variables, metadata, 'mixed', resample = False,
+                      include_qc_flags=keep_flagged_data or write_qc_flags)
+    # Writing the resampled hourly file (never carries flags, always clean)
     prepare_and_write(all_ds, outpath, variables, metadata, '60min')
 
     logger.info(f'Files saved to {os.path.join(outpath, name)}...')
@@ -108,7 +147,9 @@ def join_l2(file1,file2,outpath,variables,metadata) -> xr.Dataset:
 
 def main():
     args = parse_arguments_join()
-    _ = join_l2(args.file1, args.file2, args.outpath, args.variables, args.metadata)
+    _ = join_l2(args.file1, args.file2, args.outpath, args.variables, args.metadata,
+                keep_flagged_data=args.keep_flagged_data,
+                write_qc_flags=args.write_qc_flags)
 
 if __name__ == "__main__":
     main()
