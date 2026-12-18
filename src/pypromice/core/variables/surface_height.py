@@ -6,7 +6,10 @@ import pandas as pd
 import numpy as np
 import xarray as xr
 from sklearn.linear_model import LinearRegression
-from pypromice.core.qc.github_data_issues import adjustData, get_dynamic_adjust_after
+from pypromice.core.qc.github_data_issues import (
+    adjustData,
+    get_dynamic_adjust_after,
+)
 import logging
 logger = logging.getLogger(__name__)
 
@@ -149,6 +152,171 @@ def _start_before_use(t, unused, margin="3D"):
     used = s.index[~s.values]
     return s.index[0] if len(used) == 0 else s.index[s.index > used[-1]][0]
 
+def _remove_spikes(series, window="7D", max_deviation=1):
+    """Remove the values more than ``max_deviation`` away from the median of
+    the ``window`` around them."""
+    median = series.rolling(window, center=True, min_periods=1).median()
+    return series.where(~((series - median).abs() > max_deviation))
+
+def _gaps(series, min_gap):
+    """Gaps of ``series`` longer than ``min_gap`` that follow valid data, as
+    ``(t0, t1)``: last valid time before the gap and first valid time after
+    it (None if the series does not come back)."""
+    min_gap = pd.Timedelta(min_gap)
+    valid = series.dropna().index
+    if len(valid) == 0:
+        return []
+    dt = valid.to_series().diff()
+    gaps = [(valid[i - 1], valid[i]) for i in np.flatnonzero(dt.values > min_gap)]
+    if series.index[-1] - valid[-1] > min_gap:
+        gaps.append((valid[-1], None))
+    return gaps
+
+def _fill_from_stake(z, stake, min_gap="3D", months=None, within=None,
+                     reanchor=False, stop_month=None, max_step=None):
+    """Fill the gaps of the ice surface height ``z`` (pressure transducer)
+    with the surface height of the stake ``stake``.
+
+    Only the gaps longer than ``min_gap`` that follow valid data are filled
+    (shorter ones are interpolated elsewhere). The stake is shifted to continue
+    ``z`` where the gap starts (medians over one day). If ``z`` comes back
+    after the gap:
+
+    - ``reanchor=False``: the difference with the stake at the return is
+      distributed linearly over the gap, so that the filled series joins
+      ``z`` on both sides and keeps its overall ablation;
+    - ``reanchor=True``: ``z`` is shifted from its return onward to continue
+      the stake, the step at the return of the sensor is then not seen as melt.
+
+    If the stake only starts within the gap and ``z`` comes back
+    (``reanchor=False``), the stake is joined to ``z`` at its return only,
+    and the part of the gap before the stake is left empty.
+
+    Parameters
+    ----------
+    z, stake : pandas.Series
+        On the same DatetimeIndex.
+    months : iterable of int, optional
+        Only the gaps starting in these months are filled.
+    within : pandas.Series of bool, optional
+        Only these times are filled, and only the gaps starting there, up to
+        the end of the period (of True values) where the gap starts. A
+        return of ``z`` after it is ignored.
+    stop_month : int, optional
+        The filling stops at the start of this month of the year the gap
+        starts (e.g. 11: the stake is not used for the next melt season).
+    max_step : float, optional
+        If given, within the gap a larger change of the stake within 3 days
+        is a step (e.g. re-drilled stake), not melt: it is removed. Not
+        used by default: the noise of hourly stake data makes it fragile and
+        the re-drilled stakes are corrected in the adjustment files.
+
+    Returns
+    -------
+    pandas.Series
+    """
+    out = z.copy()
+    day = pd.Timedelta("1D")
+    for t0, t1 in _gaps(z, min_gap):
+        if months is not None and t0.month not in months:
+            continue
+        if within is not None and not within.loc[t0]:
+            continue
+        if within is not None and t1 is not None and not within.loc[t1]:
+            # z only comes back after the period: not joined
+            t1 = None
+        end = t1 if t1 is not None else z.index[-1] + pd.Timedelta("1ns")
+        if stop_month is not None:
+            end = min(end, pd.Timestamp(year=t0.year, month=stop_month, day=1))
+        if within is not None:
+            # only up to the end of the period where the gap starts
+            after = within[within.index > t0]
+            outside = after.index[~after.values]
+            if len(outside) > 0 and outside[0] < end:
+                end = outside[0]
+                t1 = None
+        inside = (z.index > t0) & (z.index < end)
+        if within is not None:
+            inside &= within.values
+        ref = stake[inside]
+        if ref.notnull().sum() == 0:
+            continue
+        if max_step is not None:
+            valid = ref.dropna()
+            change = valid.diff().fillna(0.0)
+            since_previous = valid.index.to_series().diff()
+            change = change.mask((change.abs() > max_step)
+                                 & (since_previous <= pd.Timedelta("3D")), 0.0)
+            ref = (valid.iloc[0] + change.cumsum()).reindex(ref.index)
+        before = stake[(stake.index > t0 - day) & (stake.index <= t0)].median()
+        if not np.isfinite(before) and t1 is not None and not reanchor:
+            # the stake starts within the gap: it is joined to the return of
+            # z only, the part of the gap before it is interpolated elsewhere
+            end_ref = ref.dropna()
+            off1 = (out[(out.index >= t1) & (out.index < t1 + day)].median()
+                    - end_ref[end_ref.index >= end_ref.index[-1] - day].median())
+            if np.isfinite(off1):
+                out[inside] = _interpolate_within(ref + off1, "3D").values
+            continue
+        if not np.isfinite(before):
+            start_ref = ref.dropna()
+            before = start_ref[start_ref.index <= start_ref.index[0] + day].median()
+        off0 = out[(out.index > t0 - day) & (out.index <= t0)].median() - before
+        if not np.isfinite(off0):
+            continue
+        fill = ref + off0
+        if t1 is not None and not reanchor:
+            # the stake at the end of the gap (not across the return of z)
+            end_ref = ref.dropna()
+            off1 = (out[(out.index >= t1) & (out.index < t1 + day)].median()
+                    - end_ref[end_ref.index >= end_ref.index[-1] - day].median())
+            if np.isfinite(off1):
+                frac = (ref.index - t0) / (t1 - t0)
+                fill = fill + (off1 - off0) * np.asarray(frac, dtype=float)
+        fill = _interpolate_within(fill, "3D")
+        out[inside] = fill.values
+        filled = fill.dropna()
+        if reanchor and t1 is not None and len(filled) > 0 \
+                and t1 - filled.index[-1] <= pd.Timedelta("3D"):
+            before = filled[filled.index >= filled.index[-1] - day].median()
+            after = out[(out.index >= t1) & (out.index < t1 + day)].median()
+            if np.isfinite(after):
+                out[out.index >= t1] += before - after
+    return out
+
+def _in_short_gap(series, max_gap):
+    """True where ``series`` is valid or in a gap of at most ``max_gap``
+    between two valid values."""
+    t = series.index.to_series()
+    valid_t = t.where(series.notnull())
+    gap = valid_t.bfill() - valid_t.ffill()
+    return series.notnull() | (gap <= pd.Timedelta(max_gap))
+
+def _align_after_gaps(hs1, hs2, t_from, t_to, in_ablation, recorder,
+                      min_gap="7D"):
+    """Outside the ablation periods z_surf_combined is the mean of hs1 and
+    hs2. When one of them comes back after a gap longer than ``min_gap``
+    (e.g. re-installed at another height), it is shifted to the other one
+    (median of their difference over the 3 days after its return), so that
+    the mean does not jump. When both come back together (e.g. station
+    off), hs2 is shifted to hs1. Only returns between ``t_from`` (excluded)
+    and ``t_to`` (included) are considered, so that the shifts are made in
+    chronological order with the other alignment shifts."""
+    day = pd.Timedelta("1D")
+    for a, b, name_a, name_b in [(hs2, hs1, "z_surf_2", "z_surf_1"),
+                                 (hs1, hs2, "z_surf_1", "z_surf_2")]:
+        for t0, t1 in _gaps(a, min_gap):
+            if t1 is None or not (t_from < t1 <= t_to) or in_ablation[t1]:
+                continue
+            # both came back together: only hs2 is shifted
+            if name_a == "z_surf_1" and b[t1 - day:t1].isnull().all():
+                continue
+            d = (b - a)[t1:t1 + 3 * day].dropna()
+            if len(d) > 0:
+                logger.debug(f"adjusting {name_a} to {name_b} after a gap")
+                recorder.shift(a, name_a, t1, float(d.median()),
+                               f"{t1.year} {name_a} to {name_b} after a gap")
+
 def _first(series, duration):
     """Samples of ``series`` within ``duration`` of its first timestamp."""
     if len(series) == 0:
@@ -247,11 +415,33 @@ def process_surface_height(ds, data_adjustments_dir, station_config={},
             ds['z_surf_2'] = ds['z_surf_2'].combine_first(
                 z_boom_best_l.sel(time=first_valid_index) - z_boom_best_l)
 
+    # z_surf_1 with the corrections of the sensor but without the "auto:" rows,
+    # which align it to the other series: the snow depth during ablation is read
+    # from it, so that it does not depend on how the alignment was done
+    # The same goes for the dating of the ablation periods, from z_ice_surf and
+    # z_surf_2: the "auto:" rows are dated from the ablation periods
+    sensor_vars = [v for v in ['z_surf_1', 'z_surf_2', 'z_ice_surf'] if v in ds.data_vars]
+    sensor = adjustData(ds[sensor_vars], data_adjustments_dir,
+                        var_list=sensor_vars, skip_comment='auto:')
+    z_surf_1_sensor = sensor['z_surf_1']
+
     # Adjust data for the created surface height variables
     ds = adjustData(ds, data_adjustments_dir, var_list=['z_surf_1', 'z_surf_2', 'z_ice_surf'])
 
     # Convert to dataframe and combine surface height variables
     df_in = ds[[v for v in ['z_surf_1', 'z_surf_2', 'z_ice_surf'] if v in ds.data_vars]].to_dataframe()
+
+    df_in['z_surf_1_sensor'] = z_surf_1_sensor.to_series()
+    for v in ['z_surf_2', 'z_ice_surf']:
+        if v in sensor_vars:
+            df_in[v + '_sensor'] = sensor[v].to_series()
+
+    # where z_ice_surf (z_pt_cor) has data: combine_surface_height only returns
+    # it within the ablation periods, but the post-processing needs to know
+    # where it was available at all
+    z_available = (xr.DataArray(df_in['z_ice_surf'].notnull().values,
+                                dims='time', coords={'time': ds.time})
+                   if 'z_ice_surf' in df_in else None)
 
     dynamic_adjust_after = get_dynamic_adjust_after(
         data_adjustments_dir, ds.attrs['station_id'])
@@ -273,12 +463,23 @@ def process_surface_height(ds, data_adjustments_dir, station_config={},
 
     if ds.attrs['site_type'] == 'ablation':
         # post processing of ice surface height (rolling median smoothing + gap-fill)
+        if z_available is not None:
+            # the gaps of the pressure transducer filled within the ablation
+            # periods (from the stake or interpolated) are kept
+            z_available = z_available | ds['z_ice_surf'].notnull()
         z_ice_surf = post_processing_z_ice_surf(
-            ds['z_ice_surf'], ds['z_surf_combined'], ds['z_surf_2_adj']
+            ds['z_ice_surf'], ds['z_surf_combined'], ds['z_surf_2_adj'],
+            z_available=z_available
         )
         ds['z_ice_surf'] = ('time', z_ice_surf.values)
 
-        ds['z_surf_combined'] = np.maximum(ds['z_surf_combined'], ds['z_ice_surf'])
+        # where there is no ice surface (no pressure transducer and no stake),
+        # z_surf_combined is kept rather than set to NaN; where z_surf_combined
+        # is missing (no sensor measuring) it stays missing: it does not fall
+        # back to the ice surface
+        ds['z_surf_combined'] = xr.where(ds['z_ice_surf'].notnull(),
+                                         np.maximum(ds['z_surf_combined'], ds['z_ice_surf']),
+                                         ds['z_surf_combined'], keep_attrs=True)
         ds['snow_height'] = np.maximum(0, ds['z_surf_combined'] - ds['z_ice_surf'])
         ds['z_ice_surf'] = ds['z_ice_surf'].where(ds.snow_height.notnull())
     elif ds.attrs['site_type'] in ['accumulation', 'bedrock']:
@@ -295,13 +496,17 @@ def process_surface_height(ds, data_adjustments_dir, station_config={},
 
 def find_ablation_periods(df, threshold_ablation, min_period="2D",
                        max_gap="60D", shift_threshold=3,
-                       smooth_window="14D", interp_limit=72):
+                       smooth_window="14D", interp_limit=72, tolerance=0.05,
+                       z_surf_2=None):
     """Find ice-ablation periods from pressure-transducer surface height.
 
     Spurious step changes in ``z_ice_surf`` are removed before the time series
     is interpolated and smoothed. Ablation is initially detected from the
-    derivative of the smoothed surface height and the beginning and end of each
-    ablation season are refined using the curvature of the smoothed series.
+    derivative of the smoothed surface height. The beginning and end of each
+    ablation season are then taken from the surface height itself: the season
+    ends when it first gets within ``tolerance`` of its lowest level of the
+    season, and starts when it last was within ``tolerance`` of its highest
+    level before that.
 
     Args:
         df (pd.DataFrame): DataFrame containing ``z_ice_surf`` and a
@@ -318,6 +523,15 @@ def find_ablation_periods(df, threshold_ablation, min_period="2D",
             centered smoothing operations. Defaults to ``"14D"``.
         interp_limit (int, optional): Maximum number of consecutive hourly
             values to interpolate. Defaults to 72.
+        tolerance (float, optional): Ice melt that is not distinguished from
+            the noise of the pressure transducer, used to date the beginning
+            and end of the ablation season. Defaults to 0.05 m.
+        z_surf_2 (pd.Series, optional): Surface height from the stake, on
+            the index of ``df``. When the pressure transducer stops for more
+            than 3 days between June and September, the stake continues it
+            (see ``_fill_from_stake``, with the return of the transducer
+            shifted to the stake), so that the end of the season is dated
+            from when the stake stops going down.
 
     Returns:
         tuple: ``(ind_ablation, smoothed_PT, diff_series, ddiff_series,
@@ -328,6 +542,15 @@ def find_ablation_periods(df, threshold_ablation, min_period="2D",
     # the detection works on an hourly grid so that it does not depend on the
     # time step of df (10 min, hourly, irregular)
     z = df["z_ice_surf"].resample("h").mean()
+
+    # remove spikes: the season is dated from its lowest level, and what is left
+    # of a spike after the step removal below would shift that level
+    z = _remove_spikes(z)
+
+    # the stake takes over when the pressure transducer stops during the melt
+    if z_surf_2 is not None and z_surf_2.notnull().any():
+        z = _fill_from_stake(z, z_surf_2.resample("h").mean().reindex(z.index),
+                             months=(6, 7, 8, 9), reanchor=True, stop_month=11)
 
     # remove spurious shifts in z_ice_surf
     # differences are taken between consecutive valid samples, not consecutive
@@ -394,41 +617,49 @@ def find_ablation_periods(df, threshold_ablation, min_period="2D",
                 < pd.Timedelta(max_gap)):
             ind_ablation[idx[i, 1] + 1:idx[i + 1, 0]] = True
 
-    # redefine start and end from curvature
+    # redefine start and end from the ice surface height
     idx = np.argwhere(
         np.diff(np.r_[False, ind_ablation, False])
     ).reshape(-1, 2)
     idx[:, 1] -= 1
 
+    level = hourly_interp.rolling("3D", center=True, min_periods=1).median()
+    # z_corrected holds the last value through the gaps: only measured periods
+    level = level.where(z.interpolate(limit=interp_limit).notnull())
+    refined = np.zeros_like(ind_ablation)
+
     for start, end in idx:
-        rough_start = df.index[start]
-        rough_end = df.index[end]
-
-        search_start = ddiff_series.loc[
-            rough_start - pd.Timedelta("10D"):
-            rough_start + pd.Timedelta("30D")
+        # the detection is restricted to June-September: the melt can start
+        # some weeks before
+        season = level.loc[
+            df.index[start] - pd.Timedelta("30D"):
+            df.index[end] + pd.Timedelta("30D")
         ].dropna()
 
-        if len(search_start):
-            start_date = search_start.idxmin()
-            ind_ablation[
-                (df.index >= rough_start) &
-                (df.index < start_date)
-            ] = False
+        if season.empty:
+            refined[start:end + 1] = True
+            continue
 
-        search_end = ddiff_series.loc[
-            rough_end - pd.Timedelta("30D"):
-            rough_end + pd.Timedelta("10D")
-        ].dropna()
+        # the melt that comes after end_date is within the noise
+        end_date = season.index[season.values <= season.min() + tolerance][0]
+        # and so is the melt that came before start_date
+        before = season.loc[:end_date]
+        start_date = before.index[before.values >= before.cummax().values - tolerance][-1]
+        # the data come back (after a gap) during the melt: the season starts
+        # with them, the first days can not be dated from the melt
+        first = before.index[0]
+        after_gap = level.loc[first - pd.Timedelta("3D"):first].dropna().index[0] == first
+        if after_gap and start_date - first < pd.Timedelta("7D") \
+                and before.loc[start_date:].iloc[-1] < before.iloc[0] - tolerance:
+            start_date = first
 
-        if len(search_end):
-            end_date = search_end.idxmax()
-            ind_ablation[
-                (df.index > end_date) &
-                (df.index <= rough_end)
-            ] = False
+        if end_date - start_date < pd.Timedelta(min_period):
+            # the whole drop is a single step: not enough to date the season
+            refined[start:end + 1] = True
+        else:
+            refined |= (df.index >= start_date) & (df.index <= end_date)
 
-    return ind_ablation, smoothed_PT, diff_series, ddiff_series, z_corrected
+    return refined, smoothed_PT, diff_series, ddiff_series, z_corrected
 
 def estimate_ablation_period_by_year(df, ind_ablation):
     """Estimate the beginning and end of the ablation period for each year.
@@ -573,20 +804,95 @@ def align_surface_heights(hs1, hs2, z, recorder=None):
 
     return hs1, hs2, z
 
+def _align_to_ice_at_end(hs, name, y, ice_end, t_end, t_next, z, unused,
+                         half_window, recorder):
+    """Shift ``hs`` to the ice surface ``ice_end`` at the end ``t_end`` of
+    an ablation period: from its level on the last day of the period, or if it
+    does not measure then, on its first day within the following 30 days.
+    Otherwise it is shifted to the pressure transducer around the start
+    ``t_next`` of the next ablation period (+/- ``half_window``)."""
+    day = pd.Timedelta("1D")
+    level = _window(hs, t_end, "1D", "0D").dropna()
+    if len(level) == 0:
+        after = _window(hs, t_end, "0D", "30D").dropna()
+        if len(after) > 0:
+            level = after[:after.index[0] + day]
+    if len(level) > 0:
+        recorder.shift(hs, name, _start_before_use(t_end, unused),
+                       ice_end - float(level.median()),
+                       f"{y} {name} to z_ice_surf at end of ablation")
+    elif t_next is not None:
+        d = (_window(z, t_next, half_window, half_window)
+             - _window(hs, t_next, half_window, half_window)).dropna()
+        if len(d) > 0:
+            recorder.shift(hs, name, _start_before_use(t_end, unused),
+                           float(d.mean()),
+                           f"{y} {name} to z_ice_surf at start of next ablation")
+
+
+def _align_without_ablation(hs1, hs2, y, missing_hs2, recorder):
+    """Year ``y`` without ablation period: z_surf_2 coming back after a year
+    without it is shifted to z_surf_1, otherwise z_surf_1 is shifted to
+    z_surf_2, so that their means over the following winter (September to
+    March) match. Returns whether z_surf_2 is missing that winter."""
+    winter = slice(f"{y}-09-01", f"{y + 1}-03-01")
+    if hs2[winter].isnull().all():
+        return True
+    d = (hs1[winter] - hs2[winter]).dropna()
+    if len(d) == 0:
+        return missing_hs2
+    if missing_hs2:
+        recorder.shift(hs2, "z_surf_2", pd.Timestamp(f"{y}-01-01", tz=hs2.index.tz),
+                       float(d.mean()), f"{y} z_surf_2 to z_surf_1 after missing z_surf_2")
+    else:
+        recorder.shift(hs1, "z_surf_1", pd.Timestamp(f"{y}-09-01", tz=hs1.index.tz),
+                       -float(d.mean()), f"{y} z_surf_1 to z_surf_2 in winter without ablation")
+    return False
+
+
 def combine_surface_height(df, site_type, threshold_ablation = -0.0002,
                            recorder=None):
-    '''Combines the data from three sensor: the two sonic rangers and the
-    pressure transducer, to recreate the surface height, the ice surface height
-    and the snow depth through the years. For the accumulation sites, it is
-    only the average of the two sonic rangers (after manual adjustments to
-    correct maintenance shifts). For the ablation sites, first an ablation
-    period is estimated each year (either the period when z_pt_cor decreases
-    or JJA if no better estimate) then different adjustmnents are conducted
-    to stitch the three time series together: z_ice_surface (adjusted from
-    z_pt_cor) or if unavailable, z_surf_2 (adjusted from z_stake)
-    are used in the ablation period while an average of z_surf_1 and z_surf_2
-    are used otherwise, after they are being adjusted to z_ice_surf at the end
-    of the ablation season.
+    '''Combines the data from three sensors: the two sonic rangers (z_surf_1
+    on the station, z_surf_2 on the stake) and the pressure transducer
+    (z_ice_surf), into the surface height, the ice surface height and the
+    snow depth.
+
+    At accumulation sites, z_surf_combined is the mean of z_surf_1 and
+    z_surf_2 (z_surf_2 shifted to z_surf_1 over the whole record).
+
+    At ablation sites:
+
+    - the ablation periods start on the first day and end on the last day
+      of decrease of the ice surface height (see ``find_ablation_periods``);
+    - outside the ablation periods z_surf_combined is the mean of z_surf_1
+      and z_surf_2;
+    - within the ablation periods it is the ice surface from the pressure
+      transducer, continued by the stake where the transducer is missing;
+    - at the end of each ablation period z_surf_2 is shifted to the ice
+      surface, so that the next snow season starts from it, and z_surf_1 to
+      z_surf_2 over the following snow season (to the ice surface without
+      z_surf_2). A sensor not measuring at the end is shifted at the start of
+      the next ablation period;
+    - before an ablation period, the pressure transducer is shifted so that
+      its level over the week before the period matches its level over the
+      week after the previous one (the ice surface does not change in
+      between, the transducer drifts);
+    - in a year without ablation period, z_surf_1 is shifted to z_surf_2 over
+      the winter (z_surf_2 to z_surf_1 if it was missing the year before);
+    - a sensor that comes back after a gap is shifted to continue the
+      others: the pressure transducer (gap of more than 30 days) to
+      z_surf_combined just before its return in the ablation period (the ice
+      surface continued by the stake, or the stake), else to the stake (or
+      z_surf_1 without stake) at its return; a
+      sonic ranger (gap of more than 7 days, outside the ablation periods) to
+      the other one.
+
+    These shifts are recorded by ``recorder``: before the
+    ``dynamic_adjust_after`` time of the adjustment file they are not
+    applied, all the shifts being in the adjustment file. Every other problem
+    (outliers, drifts, re-drillings) is handled by the adjustment and flag
+    files. The returned z_ice_surf is only defined within the ablation
+    periods.
 
     Parameters
     ----------
@@ -613,7 +919,10 @@ def combine_surface_height(df, site_type, threshold_ablation = -0.0002,
         logger.info('-> did not find z_ice_surf')
         df["z_ice_surf"] = df["z_surf_1"].values*np.nan
 
-    if site_type in ['accumulation', 'bedrock']:
+    # an ablation station with only the boom (no pressure transducer and no
+    # stake): the surface is the boom, as at the accumulation sites
+    boom_only = df['z_ice_surf'].isnull().all() and df['z_surf_2'].isnull().all()
+    if site_type in ['accumulation', 'bedrock'] or boom_only:
         logger.info('-> no z_pt or accumulation site: averaging z_surf_1 and z_surf_2')
         df["z_surf_1_adj"] = hampel(_interpolate_within(df["z_surf_1"], "3D")).values
         df["z_surf_2_adj"] = hampel(_interpolate_within(df["z_surf_2"], "3D")).values
@@ -638,15 +947,28 @@ def combine_surface_height(df, site_type, threshold_ablation = -0.0002,
     else:
         logger.info('-> ablation site')
         # smoothing and filtering pressure transducer data
-        df["z_ice_surf_adj"] = hampel(_interpolate_within(df["z_ice_surf"], "3D")).values
+        df["z_ice_surf_adj"] = hampel(_interpolate_within(
+            _remove_spikes(df["z_ice_surf"]), "3D")).values
         df["z_surf_1_adj"] = hampel(_interpolate_within(df["z_surf_1"], "3D")).values
         df["z_surf_2_adj"] = hampel(_interpolate_within(df["z_surf_2"], "3D")).values
 
         df["z_surf_1_adj"] = hampel(_interpolate_within(df["z_surf_1"], "3D"), k=24, t0=5).values
         df["z_surf_2_adj"] = hampel(_interpolate_within(df["z_surf_2"], "3D"), k=24, t0=5).values
 
+        # the ablation periods are dated without the "auto:" rows of the
+        # adjustment files (see process_surface_height), which are dated from them
+        dating = df
+        if "z_ice_surf_sensor" in df:
+            dating = pd.DataFrame({"z_ice_surf": df["z_ice_surf_sensor"]}, index=df.index)
+        # z_surf_2 before the automatic alignment: used for the dating and to
+        # fill the gaps of the pressure transducer, so that the alignment
+        # shifts (also those of the "auto:" rows) do not end up in the ice surface
+        stake = df["z_surf_2_adj"].copy()
+        if "z_surf_2_sensor" in df:
+            stake = hampel(_interpolate_within(df["z_surf_2_sensor"], "3D"), k=24, t0=5)
         ind_ablation, _, _, _, _ =  find_ablation_periods(
-                        df,  threshold_ablation=threshold_ablation)
+                        dating,  threshold_ablation=threshold_ablation,
+                        z_surf_2=stake)
 
         hs1=_interpolate_within(df["z_surf_1_adj"], "2D").copy()
         hs2=_interpolate_within(df["z_surf_2_adj"], "2D").copy()
@@ -659,301 +981,153 @@ def combine_surface_height(df, site_type, threshold_ablation = -0.0002,
         ind_ablation, years, ind_start, ind_end = \
             estimate_ablation_period_by_year(df, ind_ablation)
 
-        # when hs1 and hs2 are not used in z_surf_combined (see below): hs1
-        # during ablation, hs2 during ablation when z is available
-        hs1_unused = pd.Series(np.asarray(ind_ablation, dtype=bool), index=df.index)
-        hs2_unused = hs1_unused & z.notnull()
+        in_ablation = pd.Series(np.asarray(ind_ablation, dtype=bool), index=df.index)
+        # when hs1 and hs2 are not used in z_surf_combined: hs1 during
+        # ablation, hs2 during ablation when z is available
+        hs1_unused = in_ablation
+        hs2_unused = in_ablation & z.notnull()
+        # pressure transducer gaps longer than 3 days within the ablation
+        # periods are continued by the stake (see below)
+        z_measured = _in_short_gap(df["z_ice_surf"], "3D")
+        day = pd.Timedelta("1D")
 
-        # adjustement loop
-        missing_hs2 = 0 # if hs2 is missing then when it comes back it is adjusted to hs1
-        hs2_ref = 0 # by default, the PT is the reference: hs1 and 2 will be adjusted to PT
-        # but if it is missing one year or one winter, then it needs to be rajusted
-        # to hs1 and hs2 the year after.
-
-
+        t_aligned = df.index[0] - day
+        prev_end = None  # (year, end) of the previous ablation period
+        missing_hs2 = False
         for i, y in enumerate(years):
-            logger.debug(f'{y}: Ablation from {z.index[ind_start[i]]} to {z.index[ind_end[i]]}')
+            if ind_start[i] == -999 or ind_end[i] == -999:
+                # year without ablation period
+                missing_hs2 = _align_without_ablation(hs1, hs2, y, missing_hs2, recorder)
+                continue
+            t_start, t_end = z.index[ind_start[i]], z.index[ind_end[i]]
+            logger.debug(f'{y}: Ablation from {t_start} to {t_end}')
 
-            # defining subsets of hs1, hs2, z
-            hs1_jja =  hs1[str(y)+'-06-01':str(y)+'-09-01']
-            hs2_jja =  hs2[str(y)+'-06-01':str(y)+'-09-01']
-            z_jja =  z[str(y)+'-06-01':str(y)+'-09-01']
+            # sonic rangers coming back after a gap before this period
+            _align_after_gaps(hs1, hs2, t_aligned, t_start, in_ablation, recorder)
+            t_aligned = t_end
 
-            z_ablation = z.iloc[ind_start[i]:ind_end[i]]
-            hs2_ablation = hs2.iloc[ind_start[i]:ind_end[i]]
+            z_period = z[t_start:t_end].dropna()
+            if len(z_period) > 0:
+                t_first = z_period.index[0]
+                last_before = z[:t_first - pd.Timedelta("1ns")].last_valid_index()
+                if last_before is not None and t_first - last_before > pd.Timedelta("30D"):
+                    # pressure transducer coming back after a gap (re-installed,
+                    # stopped) within an ablation period: shifted to continue
+                    # z_surf_combined before its return (the ice surface
+                    # continued by the stake, or the stake), or if there is
+                    # none, to the stake (z_surf_1 without stake) at its return
+                    cont = _fill_from_stake(z.where(~in_ablation | z_measured), stake,
+                                            within=in_ablation, reanchor=True)
+                    before = cont[t_start:t_first - pd.Timedelta("1ns")].dropna()
+                    if len(before) == 0:
+                        before = hs2[t_start:t_first - pd.Timedelta("1ns")].dropna()
+                    z_first = float(z[t_first:t_first + day].median())
+                    if len(before) > 0 and t_first - before.index[-1] <= 3 * day:
+                        level = float(before[before.index[-1] - day:].median())
+                        recorder.shift(z, "z_ice_surf", t_first, level - z_first,
+                                       f"{y} z_ice_surf to the surface before its return after a gap")
+                    else:
+                        for ref, name in [(hs2, "z_surf_2"), (hs1, "z_surf_1")]:
+                            d = (ref - z)[t_first:t_first + day].dropna()
+                            if len(d) > 0:
+                                recorder.shift(z, "z_ice_surf", t_first, float(d.median()),
+                                               f"{y} z_ice_surf to {name} after a gap")
+                                break
+                elif prev_end is not None and prev_end[0] == y - 1 \
+                        and len(_gaps(z[prev_end[1]:t_start], "30D")) == 0:
+                    # the ice surface does not change between two ablation
+                    # periods, but the pressure transducer drifts (e.g. while
+                    # its hole refreezes): z over the week before the period
+                    # is shifted to z over the week after the previous one
+                    after_end = z[prev_end[1]:prev_end[1] + 7 * day].dropna()
+                    before_start = z[t_start - 7 * day:t_start].dropna()
+                    if len(before_start) == 0:
+                        before_start = z_period[t_first:t_first + day]
+                    if len(after_end) > 0:
+                        delta = float(after_end.median()) - float(before_start.median())
+                        if abs(delta) > 0.05:
+                            recorder.shift(z, "z_ice_surf", before_start.index[0], delta,
+                                           f"{y} z_ice_surf to the ice surface at the end of the previous ablation")
 
-            hs1_year = hs1[str(y)]
-            hs2_year = hs2[str(y)]
+            # ice surface at the end of the period (the pressure transducer,
+            # continued by the stake if it stopped)
+            ice = _fill_from_stake(z.where(~in_ablation | z_measured), stake,
+                                   within=in_ablation)
+            ice_end = _window(ice, t_end, "1D", "0D").dropna()
+            if len(ice_end) == 0:
+                ice_end = _window(hs2, t_end, "1D", "0D").dropna()
+            prev_end = (y, t_end)
+            if len(ice_end) == 0:
+                continue
+            ice_end = float(ice_end.median())
+            t_next = (z.index[ind_start[i + 1]]
+                      if i + 1 < len(years) and ind_start[i + 1] != -999 else None)
 
-            hs2_winter = hs2[str(y)+'-01-01':str(y)+'-03-01'].copy()
-            z_winter = z[str(y)+'-01-01':str(y)+'-03-01'].copy()
-
-            z_year = z[str(y)]
-            if hs1_jja.isnull().all() and hs2_jja.isnull().all() and z_jja.isnull().all():
-                    # if there is no height for a year between June and September
-                    # then the adjustment cannot be made automatically
-                    # it needs to be specified manually on the adjustment files
-                    # on https://github.com/GEUS-Glaciology-and-Climate/PROMICE-AWS-data-issues
-                    continue
-
-            if all(np.isnan(z_jja)) and any(~np.isnan(hs2_jja)):
-                # if there is no PT for a given year, but there is some hs2
-                # then z will be adjusted to hs2 next time it is available
-                hs2_ref = 1
-
-            if all(np.isnan(z_winter)) and all(np.isnan(hs2_winter)):
-                # if there is no PT nor hs2 during the winter, then again
-                # we need to adjust z to match hs2 when ablation starts
-                hs2_ref = 1
-
-            # adjustment at the start of the ablation season
-            if hs2_ref:
-                # if hs2 has been taken as reference in the previous years
-                # then we check if pressure transducer is reinstalled and needs
-                # to be adjusted
-                if ind_start[i] != -999:
-                    # the first year there is both ablation and PT data available
-                    # then PT is adjusted to hs2
-                    if any(~np.isnan(z_ablation)) and any(~np.isnan(hs2_ablation)):
-                        tmp1 = z_ablation.copy()
-                        tmp2 = hs2_ablation.copy()
-                        # tmp1[np.isnan(tmp2)] = np.nan
-                        # tmp2[np.isnan(tmp1)] = np.nan
-
-                        # in some instances, the PT data is available but no ablation
-                        # is recorded, then hs2 remains the reference during that time.
-                        # When eventually there is ablation, then we need to find the
-                        # first index in these preceding ablation-free years
-                        # the shift will be applied back from this point
-                        # first_index = z[:z[str(y)].first_valid_index()].isnull().iloc[::-1].idxmax()
-                        # z[first_index:] = z[first_index:] -  np.nanmean(tmp1)  +  np.nanmean(tmp2)
-                        # hs2_ref = 0 # from now on PT is the reference
-
-                        # in some other instance, z just need to be adjusted to hs2
-                        # first_index = z[str(y)].first_valid_index()
-                        first_index = z.iloc[ind_start[i]:].first_valid_index() # of ablation
-                        if np.isnan(hs2[first_index]):
-                            first_index_2 = hs2.iloc[ind_start[i]:].first_valid_index()
-                            if (first_index_2 - first_index)>pd.Timedelta('30d'):
-                                logger.debug('adjusting z to hs1')
-                                if np.isnan(hs1[first_index]):
-                                    first_index = hs1.iloc[ind_start[i]:].first_valid_index()
-                                recorder.shift(z, "z_ice_surf", first_index,
-                                               hs1[first_index] - z[first_index],
-                                               f"{y} z_ice_surf to z_surf_1 at start of ablation")
-                            else:
-                                logger.debug('adjusting z to hs2')
-                                first_index = hs2.iloc[ind_start[i]:].first_valid_index()
-                                recorder.shift(z, "z_ice_surf", first_index,
-                                               hs2[first_index] - z[first_index],
-                                               f"{y} z_ice_surf to z_surf_2 at start of ablation")
-                        else:
-                            logger.debug('adjusting z to hs2')
-                            recorder.shift(z, "z_ice_surf", first_index,
-                                           hs2[first_index] - z[first_index],
-                                           f"{y} z_ice_surf to z_surf_2 at start of ablation")
-                        hs2_ref = 0 # from now on PT is the reference
-
-
+            # end of the period: hs2 shifted to the ice surface
+            _align_to_ice_at_end(hs2, "z_surf_2", y, ice_end, t_end, t_next, z,
+                                 hs2_unused, "7D", recorder)
+            # hs1 shifted to hs2 over the following snow season (270 days),
+            # or without hs2, to the ice surface
+            d = (hs2 - hs1)[t_end:t_end + pd.Timedelta("270D")].dropna()
+            if len(d) > 0:
+                recorder.shift(hs1, "z_surf_1", _start_before_use(t_end, hs1_unused),
+                               float(d.mean()), f"{y} z_surf_1 to z_surf_2 after ablation")
             else:
-                # if z_pt is the reference and there is some ablation
-                # then hs1 and hs2 are adjusted to z_pt
-                if (ind_start[i] != -999) & z_year.notnull().any():
-                    # calculating first index with PT, hs1 and hs2
-                    first_index = z_year.first_valid_index()
-                    if hs1_year.notnull().any():
-                        first_index = np.max(np.array(
-                            [first_index,
-                             hs1_year.first_valid_index()]))
-                    if hs2_year.notnull().any():
-                        first_index = np.max(np.array(
-                            [first_index,
-                             hs2_year.first_valid_index()]))
+                _align_to_ice_at_end(hs1, "z_surf_1", y, ice_end, t_end, t_next, z,
+                                     hs1_unused, "14D", recorder)
 
-                    # if PT, hs1 and hs2 are all nan until station is reactivated, then
-                    first_day_of_year = pd.to_datetime(str(y)+'-01-01')
-
-                    if len(z[first_day_of_year:first_index-pd.to_timedelta('1D')])>0:
-                        if z[first_day_of_year:first_index-pd.to_timedelta('1D')].isnull().all() & \
-                            hs1[first_day_of_year:first_index-pd.to_timedelta('1D')].isnull().all() & \
-                                hs2[first_day_of_year:first_index-pd.to_timedelta('1D')].isnull().all():
-                                if (~np.isnan(np.nanmean(z[first_index:first_index+pd.to_timedelta('1D')])) \
-                                    and ~np.isnan(np.nanmean(hs2[first_index:first_index+pd.to_timedelta('1D')]))):
-                                    logger.debug(' ======= adjusting hs1 and hs2 to z_pt')
-                                    if ~np.isnan(np.nanmean(hs1[first_index:first_index+pd.to_timedelta('1D')]) ):
-                                        recorder.shift(
-                                            hs1, "z_surf_1", first_index,
-                                            np.nanmean(z[first_index:first_index+pd.to_timedelta('1D')])
-                                            - np.nanmean(hs1[first_index:first_index+pd.to_timedelta('1D')]),
-                                            f"{y} z_surf_1 to z_ice_surf after station reactivation")
-                                    if ~np.isnan(np.nanmean(hs2[first_index:first_index+pd.to_timedelta('1D')]) ):
-                                        recorder.shift(
-                                            hs2, "z_surf_2", first_index,
-                                            np.nanmean(z[first_index:first_index+pd.to_timedelta('1D')])
-                                            - np.nanmean(hs2[first_index:first_index+pd.to_timedelta('1D')]),
-                                            f"{y} z_surf_2 to z_ice_surf after station reactivation")
-
-            # adjustment taking place at the end of the ablation period
-            if (ind_end[i] != -999):
-                t_end = z.index[ind_end[i]]
-                # if y == 2023:
-                #     import pdb; pdb.set_trace()
-                # if there's ablation and
-                # if there are PT data available at the end of the melt season
-                if _window(z, t_end, "7D", "0D").notnull().any():
-                    logger.debug('adjusting hs2 to z')
-                    # then we adjust hs2 to the end-of-ablation z
-                    # first trying at the end of melt season
-                    if _window(hs2, t_end, "7D", "30D").notnull().any():
-                        logger.debug('using end of melt season')
-                        recorder.shift(
-                            hs2, "z_surf_2", _start_before_use(t_end, hs2_unused),
-                            np.nanmean(_window(z, t_end, "7D", "30D"))
-                            - np.nanmean(_window(hs2, t_end, "7D", "30D")),
-                            f"{y} z_surf_2 to z_ice_surf at end of ablation")
-                    # if not possible, then trying the end of the following accumulation season
-                    elif (i+1 < len(ind_start)):
-                        if ind_start[i+1]!=-999 and \
-                            any(~np.isnan(_window(hs2, z.index[ind_start[i+1]], "7D", "7D") \
-                                          + _window(z, z.index[ind_start[i+1]], "7D", "7D"))):
-                            logger.debug('using end of accumulation season')
-                            recorder.shift(
-                                hs2, "z_surf_2", _start_before_use(t_end, hs2_unused),
-                                np.nanmean(_window(z, z.index[ind_start[i+1]], "7D", "7D"))
-                                - np.nanmean(_window(hs2, z.index[ind_start[i+1]], "7D", "7D")),
-                                f"{y} z_surf_2 to z_ice_surf at start of next ablation")
-            else:
-                logger.debug('no ablation data')
-                hs1_following_winter = hs1[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-                hs2_following_winter = hs2[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-                if all(np.isnan(hs2_following_winter)):
-                    logger.debug('no hs2')
-                    missing_hs2 = 1
-                elif missing_hs2 == 1:
-                    logger.debug('adjusting hs2')
-                    # and if there are some hs2 during the accumulation period
-                    if any(~np.isnan(hs1_following_winter)):
-                        logger.debug('to hs1')
-                        # then we adjust hs1 to hs2 during the accumulation area
-                        # adjustment is done so that the mean hs1 and mean hs2 match
-                        # for the period when both are available
-                        hs2_following_winter[np.isnan(hs1_following_winter)] = np.nan
-                        hs1_following_winter[np.isnan(hs2_following_winter)] = np.nan
-
-                        recorder.shift(
-                            hs2, "z_surf_2", pd.Timestamp(str(y)+'-01-01'),
-                            np.nanmean(hs1_following_winter) - np.nanmean(hs2_following_winter),
-                            f"{y} z_surf_2 to z_surf_1 after missing z_surf_2")
-                        missing_hs2 = 0
-
-
-                hs1_following_winter = hs1[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-                hs2_following_winter = hs2[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-                # adjusting hs1 to hs2 (no ablation case)
-                if any(~np.isnan(hs1_following_winter)):
-                    logger.debug('adjusting hs1')
-                    # and if there are some hs2 during the accumulation period
-                    if any(~np.isnan(hs2_following_winter)):
-                        logger.debug('to hs2')
-                        # then we adjust hs1 to hs2 during the accumulation area
-                        # adjustment is done so that the mean hs1 and mean hs2 match
-                        # for the period when both are available
-                        hs1_following_winter[np.isnan(hs2_following_winter)] = np.nan
-                        hs2_following_winter[np.isnan(hs1_following_winter)] = np.nan
-
-                        recorder.shift(
-                            hs1, "z_surf_1", pd.Timestamp(str(y)+'-09-01'),
-                            np.nanmean(hs2_following_winter) - np.nanmean(hs1_following_winter),
-                            f"{y} z_surf_1 to z_surf_2 in winter without ablation")
-                        hs1_following_winter = hs1[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-
-            if ind_end[i] != -999:
-                t_end = z.index[ind_end[i]]
-                # if there is some hs1
-                hs1_following_winter = hs1[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-                hs2_following_winter = hs2[str(y)+'-09-01':str(y+1)+'-03-01'].copy()
-                if any(~np.isnan(hs1_following_winter)):
-                    logger.debug('adjusting hs1')
-                    # and if there are some hs2 during the accumulation period
-                    if any(~np.isnan(hs2_following_winter)):
-                        logger.debug('to hs2, minimizing winter difference')
-                        # then we adjust hs1 to hs2 during the accumulation area
-                        # adjustment is done so that the mean hs1 and mean hs2 match
-                        # for the period when both are available
-                        tmp1 = _window(hs1, t_end, "0D", "270D").copy()
-                        tmp2 = _window(hs2, t_end, "0D", "270D").copy()
-
-                        tmp1[np.isnan(tmp2)] = np.nan
-                        tmp2[np.isnan(tmp1)] = np.nan
-                        if tmp1.isnull().all():
-                            tmp1 = hs1_following_winter.copy()
-                            tmp2 = hs2_following_winter.copy()
-
-                            tmp1[np.isnan(tmp2)] = np.nan
-                            tmp2[np.isnan(tmp1)] = np.nan
-                        recorder.shift(hs1, "z_surf_1", _start_before_use(t_end, hs1_unused),
-                                       np.nanmean(tmp2) - np.nanmean(tmp1),
-                                       f"{y} z_surf_1 to z_surf_2 after ablation")
-
-                    # if no hs2, then use PT data available at the end of the melt season
-                    elif np.any(~np.isnan(_window(z, t_end, "14D", "7D"))):
-                        logger.debug('to z')
-                        # then we adjust hs2 to the end-of-ablation z
-                        # first trying at the end of melt season
-                        if _window(hs1, t_end, "14D", "30D").notnull().any():
-                            logger.debug('using end of melt season')
-                            recorder.shift(
-                                hs1, "z_surf_1", _start_before_use(t_end, hs1_unused),
-                                np.nanmean(_window(z, t_end, "14D", "30D"))
-                                - np.nanmean(_window(hs1, t_end, "14D", "30D")),
-                                f"{y} z_surf_1 to z_ice_surf at end of ablation")
-                        # if not possible, then trying the end of the following accumulation season
-                        elif (i+1 < len(ind_start) and ind_start[i+1]!=-999
-                              and any(~np.isnan(_window(hs1, z.index[ind_start[i+1]], "14D", "7D")+ _window(z, z.index[ind_start[i+1]], "14D", "7D")))):
-                            logger.debug('using end of accumulation season')
-                            recorder.shift(
-                                hs1, "z_surf_1", _start_before_use(t_end, hs1_unused),
-                                np.nanmean(_window(z, z.index[ind_start[i+1]], "14D", "7D"))
-                                - np.nanmean(_window(hs1, z.index[ind_start[i+1]], "14D", "7D")),
-                                f"{y} z_surf_1 to z_ice_surf at start of next ablation")
-                    elif any(~np.isnan(hs2_year)):
-                        logger.debug('to the last value of hs2')
-                        # then we adjust hs1 to hs2 during the accumulation area
-                        # adjustment is done so that the mean hs1 and mean hs2 match
-                        # for the period when both are available
-                        half_span = pd.to_timedelta('7D')
-                        tmp1 = hs1_year.loc[(hs2_year.last_valid_index()-half_span):(hs2_year.last_valid_index()+half_span)].copy()
-                        tmp2 = hs2_year.loc[(hs2_year.last_valid_index()-half_span):(hs2_year.last_valid_index()+half_span)].copy()
-
-                        recorder.shift(hs1, "z_surf_1", _start_before_use(t_end, hs1_unused),
-                                       np.nanmean(tmp2) - np.nanmean(tmp1),
-                                       f"{y} z_surf_1 to last z_surf_2 of the year")
+        # returns after the last ablation period
+        _align_after_gaps(hs1, hs2, t_aligned, df.index[-1], in_ablation, recorder)
 
         df["z_surf_1_adj"] = _interpolate_within(hs1, "2D").values
         df["z_surf_2_adj"] = _interpolate_within(hs2, "2D").values
+        # the successive interpolations above reach up to ~10 days after the
+        # last reading of a sonic ranger (e.g. a stake flagged at the end of an
+        # ablation period would then hold z_surf_combined above the ice for a
+        # week): the sonic rangers are kept only within 3 days of a reading
+        for v in ["z_surf_1", "z_surf_2"]:
+            near = _interpolate_within(df[v], "3D").notnull().values
+            df[v + "_adj"] = df[v + "_adj"].where(near)
         df["z_ice_surf_adj"] = _interpolate_within(z, "2D").values
 
         # making a summary of the surface height
         df["z_surf_combined"] = np.nan
 
-        # in winter, both SR1 and SR2 are used
+        # by default the stake (used in the ablation periods without ice surface)
         df["z_surf_combined"] = _interpolate_within(df["z_surf_2_adj"], "3D").values
 
-        # in ablation season we use SR2 instead of the SR1&2 average
-        # here two options:
-        # 1) we ignore the SR1 and only use SR2
-        # 2) we use SR1 when SR2 is not available (commented)
-        # the later one can cause jumps when SR2 starts to be available few days after SR1
+        # outside the ablation periods: mean of z_surf_1 and z_surf_2
         data_update = df[["z_surf_1_adj", "z_surf_2_adj"]].mean(axis=1).values
-
         ind_update = ~ind_ablation
-        #ind_update = np.logical_and(ind_ablation,  ~np.isnan(data_update))
         df.loc[ind_update,"z_surf_combined"] = data_update[ind_update]
 
-        # in ablation season we use pressure transducer over all other options
-        data_update = _interpolate_within(df["z_ice_surf_adj"], "3D").values
-        ind_update = np.logical_and(ind_ablation, ~np.isnan(data_update))
-        df.loc[ind_update,"z_surf_combined"] = data_update[ind_update]
+        # in ablation season the ice surface from the pressure transducer
+        ice = _interpolate_within(df["z_ice_surf_adj"], "3D")
+        # gaps of the pressure transducer within the ablation periods: the
+        # stake continues the ice surface, or if there is no stake, the ice
+        # surface is interpolated linearly between the valid values.
+        # The successive interpolations above reach up to ~10 days into the
+        # gaps (towards the value after the gap): within the ablation periods
+        # only the gaps of up to 3 days are interpolated, the others are filled
+        # below
+        ice = ice.where(~in_ablation | z_measured)
+        df["z_ice_surf_adj"] = df["z_ice_surf_adj"].where(~in_ablation | z_measured)
+        ice = _fill_from_stake(ice, stake, within=in_ablation)
+        runs = np.argwhere(np.diff(np.r_[False, in_ablation.values, False])).reshape(-1, 2)
+        for a, b in runs:
+            ice.iloc[a:b] = ice.iloc[a:b].interpolate(method="time", limit_area="inside").values
+        # no pressure transducer during the whole period: the stake
+        ice = ice.where(ice.notnull() | ~in_ablation, df["z_surf_2_adj"])
+        gap_filled = in_ablation & df["z_ice_surf_adj"].isnull() & ice.notnull()
+        df.loc[gap_filled, "z_ice_surf_adj"] = ice[gap_filled]
+
+        ind_update = in_ablation.values & ice.notnull().values
+        df.loc[ind_update, "z_surf_combined"] = ice.values[ind_update]
+
+        # the pressure transducer is only used during the ablation periods:
+        # outside of them its data (frozen in, drifting, re-installed...) do not
+        # reach the ice surface height
+        df["z_ice_surf_adj"] = df["z_ice_surf_adj"].where(ind_ablation)
 
     logger.info('surface height combination finished')
     return df['z_surf_combined'], df["z_ice_surf_adj"], df["z_surf_1_adj"], df["z_surf_2_adj"]
@@ -986,12 +1160,18 @@ def hampel(vals_orig, k=7*24, t0=15):
     return(vals)
 
 
-def post_processing_z_ice_surf(z_ice_surf, z_surf_combined, z_surf_2_adj):
+def post_processing_z_ice_surf(z_ice_surf, z_surf_combined, z_surf_2_adj,
+                               z_available=None):
     '''Smooth ice surface height (z_ice_surf) with a rolling median and fill
     short gaps, for ablation-type sites. z_surf_combined is used as a fallback
     where z_ice_surf is missing, and its time axis is the target grid the
     result is reindexed onto (so this can be re-run on a merged, multi-station
     series, not just a single station's own dataset).
+
+    Outside the ablation periods z_ice_surf is missing (the pressure transducer
+    is only used while the ice melts): the ice surface is then the lowest level
+    the surface has reached, which keeps the level it had at the end of the
+    ablation period for as long as there is snow on it.
 
     Parameters
     ----------
@@ -1002,6 +1182,10 @@ def post_processing_z_ice_surf(z_ice_surf, z_surf_combined, z_surf_2_adj):
     z_surf_2_adj : xr.DataArray
         Adjusted pressure-transducer-derived surface height, used to determine
         where z_ice_surf should remain missing rather than being gap-filled
+    z_available : xr.DataArray of bool, optional
+        Where there are pressure transducer data, also outside the ablation
+        periods, where z_ice_surf is missing on purpose. By default
+        z_ice_surf itself is used.
 
     Returns
     -------
@@ -1010,7 +1194,9 @@ def post_processing_z_ice_surf(z_ice_surf, z_surf_combined, z_surf_2_adj):
     '''
     # here we make sure that the periods where both z_stake_best and z_pt are
     # missing are also missing in z_ice_surf
-    msk = z_ice_surf.notnull() | z_surf_2_adj.notnull()
+    if z_available is None:
+        z_available = z_ice_surf.notnull()
+    msk = z_available | z_surf_2_adj.notnull()
 
     # Calculate rolling minimum for ice surface height and snow height
     ts_interpolated = np.minimum(

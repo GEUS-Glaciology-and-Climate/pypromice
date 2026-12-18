@@ -139,7 +139,7 @@ def adjustTime(ds, adj_dir, var_list=[], skip_var=[]):
     return ds_out
 
 
-def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
+def adjustData(ds, adj_dir, var_list=[], skip_var=[], skip_comment=None):
     '''Read adjustment data from .csv file. For each variable, and downstream
     dependents, adjust data accordingly if set in the adjustment .csv
 
@@ -162,6 +162,9 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
     if isinstance(adj_info, pd.DataFrame):
         adj_info = adj_info.loc[~adj_info.adjust_function.isin(
             ["time_shift", DYNAMIC_ADJUST_AFTER]), :].copy()
+        if skip_comment:
+            skipped = adj_info.comment.astype(str).str.strip().str.startswith(skip_comment)
+            adj_info = adj_info.loc[~skipped, :]
 
         # making sure that t0 and t1 columns are object dtype then replaceing nan with None
         adj_info[['t0','t1']] = adj_info[['t0','t1']].astype(object)
@@ -223,6 +226,14 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
                 if func == "add":
                     ds_out[var].loc[index_slice] = ds_out[var].loc[index_slice].values + val
 
+                if func == "add_linear":
+                    if t0 is None or t1 is None:
+                        logger.warning(f"add_linear on {var} needs both t0 and t1: row skipped")
+                    else:
+                        sel = ds_out[var].loc[index_slice]
+                        ds_out[var].loc[index_slice] = sel.values + add_linear(
+                            sel.time.values, t0, t1, val)
+
                 if func == "multiply":
                     ds_out[var].loc[index_slice] = ds_out[var].loc[index_slice].values * val
                     if "DW" in var:
@@ -266,6 +277,14 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
                     tmp = _hampel(tmp, k=7 * 24, t0=val)
                     ds_out[var].loc[index_slice] = tmp.values
 
+                if func == "rolling_median_filter":
+                    tmp = ds_out[var].loc[index_slice].to_series()
+                    ds_out[var].loc[index_slice] = rolling_median_filter(tmp, val).values
+
+                if func == "rolling_median_smooth":
+                    tmp = ds_out[var].loc[index_slice].to_series()
+                    ds_out[var].loc[index_slice] = rolling_median_smooth(tmp, val).values
+
                 if func == "grad_filter":
                     tmp = ds_out[var].loc[index_slice].copy()
                     msk = ds_out[var].loc[index_slice].copy().diff()
@@ -304,15 +323,23 @@ def adjustData(ds, adj_dir, var_list=[], skip_var=[]):
                     ds_out[var].loc[index_slice] = (ds_out[var].loc[index_slice].values + val) % 360
 
         # specific dependency for boom/stake heights
+        # the corrected variables are computed in L0toL1, before the
+        # adjustments: a value removed from one of the pair (filter on the
+        # corrected or on the raw variable) is removed from the other, so that
+        # a filter written on z_stake, z_boom_u or z_pt also reaches the
+        # surface height, which uses the corrected variables
         var_dep = {
             "z_boom_cor_u": "z_boom_u",
             "z_boom_cor_l": "z_boom_l",
             "z_stake_cor": "z_stake",
+            "z_pt_cor": "z_pt",
         }
 
         for var, dep in var_dep.items():
             if var in ds_out and dep in ds_out:
-                flagged = ds_out[var].isnull() & ds[var].notnull()
+                flagged = ((ds_out[var].isnull() & ds[var].notnull())
+                           | (ds_out[dep].isnull() & ds[dep].notnull()))
+                ds_out[var] = ds_out[var].where(~flagged)
                 ds_out[dep] = ds_out[dep].where(~flagged)
     return ds_out
 
@@ -382,6 +409,87 @@ def _getDF(flag_file):
         df=None
         logger.info(f"No {flag_file} file to read.")
     return df
+
+
+def rolling_median_filter(vals, max_dev, window="24h"):
+    '''Remove values farther than max_dev from the centered rolling median.
+
+    Meant for the wrong reflections of sonic rangers, at the native sampling
+    of the logger: the window is a duration, so that it does not depend on
+    the sampling, and it is centered, so that a real step (snowfall, station
+    visit) is kept from the moment it happens.
+
+    Parameters
+    ----------
+    vals : pd.Series
+        Series with a DatetimeIndex
+    max_dev : float
+        Largest distance to the rolling median that is kept, in the unit of
+        vals
+    window : str
+        Width of the rolling window. The default is "24h".
+
+    Returns
+    -------
+    pd.Series
+        vals, with the outliers set to NaN
+    '''
+    med = vals.rolling(window, center=True, min_periods=1).median()
+    return vals.where(~((vals - med).abs() > max_dev))
+
+
+def add_linear(time, t0, t1, val):
+    '''Offset growing linearly from 0 at t0 to val at t1.
+
+    Meant for a sensor that drifts slowly, e.g. a sonic ranger whose surface
+    ends a winter above the ice surface given by the pressure transducer when
+    the ice starts melting: the offset is taken out progressively over the
+    period rather than as a step. Only the times within [t0, t1] are changed.
+
+    Parameters
+    ----------
+    time : array of datetime64
+        Times of the values to adjust, within [t0, t1]
+    t0, t1 : pd.Timestamp
+        Start (offset 0) and end (offset val) of the period
+    val : float
+        Offset at t1
+
+    Returns
+    -------
+    np.ndarray
+        The offset at each time
+    '''
+    t0, t1 = np.datetime64(pd.Timestamp(t0)), np.datetime64(pd.Timestamp(t1))
+    frac = (np.asarray(time, dtype="datetime64[ns]") - t0) / (t1 - t0)
+    return float(val) * np.clip(frac.astype(float), 0, 1)
+
+
+def rolling_median_smooth(vals, window_hours):
+    '''Replace each value by the centered rolling median around it.
+
+    Meant for records that are noisy but usable, e.g. a pressure transducer
+    whose readings spread over a metre within a day while their daily median
+    follows the melt: the median keeps the melt and removes the scatter. The
+    window is a duration (it does not depend on the sampling) and is
+    centered, so that a real step is kept at the moment it happens (smoothed
+    over half the window). Gaps are not filled.
+
+    Parameters
+    ----------
+    vals : pd.Series
+        Series with a DatetimeIndex
+    window_hours : float
+        Width of the rolling window, in hours
+
+    Returns
+    -------
+    pd.Series
+        The smoothed series, NaN where vals is NaN
+    '''
+    window = pd.Timedelta(hours=float(window_hours))
+    med = vals.rolling(window, center=True, min_periods=1).median()
+    return med.where(vals.notnull())
 
 
 def _hampel(vals_orig, k=7*24, t0=3):

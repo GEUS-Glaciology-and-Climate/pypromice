@@ -13,12 +13,16 @@ from pypromice.core.qc.github_data_issues import (
 from pypromice.core.variables.surface_height import (
     ADJUSTMENT_COLUMNS,
     ShiftRecorder,
+    _align_after_gaps,
+    _align_without_ablation,
+    _fill_from_stake,
     _first,
     _interpolate_within,
     _window,
     combine_surface_height,
     find_ablation_periods,
     hampel,
+    process_surface_height,
 )
 
 
@@ -175,14 +179,15 @@ class TestCombineSurfaceHeightResolution(unittest.TestCase):
         doy = pd.Series(index.dayofyear + index.hour / 24, index=index)
         offsets = list(index[(doy > 253).astype(int).diff().fillna(0) != 0])
         offsets += list(index[pd.Series(index.year, index=index).diff().fillna(0) != 0])
-        # the detected end of ablation varies by a few hours around Sept 5th
+        # the detected end of ablation is when less than 5 cm of melt is left,
+        # i.e. about 2 days before Sept 5th, and varies by a few hours
         ablation_ends = [pd.Timestamp(f"{y}-09-05") for y in (2018, 2019, 2020)]
         large = diff[diff > 0.2].index
         self.assertGreater(len(large), 0)
         for t in large:
             self.assertTrue(
                 min(abs(t - s) for s in offsets) <= pd.Timedelta("1h")
-                or min(abs(t - s) for s in ablation_ends) <= pd.Timedelta("1D"), t)
+                or min(abs(t - s) for s in ablation_ends) <= pd.Timedelta("3D"), t)
 
     def test_irregular_time_steps_run(self):
         df = _ablation_site("10min")
@@ -215,6 +220,297 @@ class TestFindAblationPeriodsSparse(unittest.TestCase):
             self.assertGreater(n_full, 60 * 24, year)
             self.assertGreater(n_sparse, 0.9 * n_full, year)
         self.assertGreater((ind_full == ind_sparse).mean(), 0.98)
+
+
+def _melt_season():
+    """One summer at an ablation site. The pressure transducer comes back on
+    June 1st after a gap and rises by 8 cm in June. The snow (1 m) melts from
+    June 10th to July 20th. The ice melts from July 15th, fast until August
+    10th and slower until September 1st."""
+    index = pd.date_range("2020-01-01", "2020-12-31 23:00", freq="h")
+    days = lambda start, end: np.clip(
+        (index - pd.Timestamp(start)) / (pd.Timestamp(end) - pd.Timestamp(start)), 0, 1)
+    ice = np.asarray(-1.5 * days("2020-07-15", "2020-08-10")
+                     - 0.5 * days("2020-08-10", "2020-09-01"))
+    snow = np.asarray(1.0 * (1 - days("2020-06-10", "2020-07-20")))
+
+    pt = ice - 0.08 * np.asarray(1 - days("2020-06-01", "2020-07-01"))
+    pt = pt + np.random.default_rng(0).normal(0, 0.005, len(index))
+    pt[(index < "2020-06-01") & (index > "2020-01-15")] = np.nan
+    df = pd.DataFrame({"z_surf_1": snow, "z_ice_surf": pt}, index=index)
+    return df, pd.Series(ice, index=index), pd.Series(snow, index=index)
+
+
+class TestAblationPeriodDates(unittest.TestCase):
+    def test_dated_from_the_ice_melt(self):
+        df, _, _ = _melt_season()
+        ind = find_ablation_periods(df, threshold_ablation=-0.0002)[0]
+        melting = df.index[ind]
+        # not from June 1st (rise of the transducer) and not until August 10th
+        # (slow down of the melt)
+        self.assertLess(abs(melting[0] - pd.Timestamp("2020-07-16")),
+                        pd.Timedelta("3D"))
+        self.assertLess(abs(melting[-1] - pd.Timestamp("2020-08-30")),
+                        pd.Timedelta("3D"))
+
+
+def _melt_season_with_pt_gap(pt_return_step=-0.4, stake=True, pt_return="2020-10-10"):
+    """_melt_season where the pressure transducer stops on August 15th and
+    comes back on October 10th, ``pt_return_step`` away from the ice
+    surface. The stake reads the surface (ice and snow): snow falls from
+    September 10th."""
+    df, ice, snow = _melt_season()
+    index = df.index
+    autumn_snow = 0.3 * np.clip((index - pd.Timestamp("2020-09-10"))
+                                / pd.Timedelta("30D"), 0, 1)
+    rng = np.random.default_rng(1)
+    if stake:
+        df["z_surf_2"] = ice + snow + autumn_snow + 0.7 + rng.normal(0, 0.01, len(index))
+    gap = (index > "2020-08-15") & (index < pt_return)
+    df.loc[gap, "z_ice_surf"] = np.nan
+    df.loc[index >= pt_return, "z_ice_surf"] += pt_return_step
+    return df, ice
+
+
+class TestPressureTransducerGapInAblation(unittest.TestCase):
+    def test_end_dated_from_the_stake(self):
+        df, _ = _melt_season_with_pt_gap()
+        ind = find_ablation_periods(df, threshold_ablation=-0.0002,
+                                    z_surf_2=df["z_surf_2"])[0]
+        melting = df.index[ind]
+        # the stake stops going down at the end of the melt, not when the
+        # pressure transducer comes back lower on October 10th
+        self.assertLess(abs(melting[-1] - pd.Timestamp("2020-08-30")),
+                        pd.Timedelta("3D"))
+        self.assertLess(abs(melting[0] - pd.Timestamp("2020-07-16")),
+                        pd.Timedelta("3D"))
+
+    def test_without_stake_the_return_of_the_transducer_ends_the_season(self):
+        # what the stake is there for
+        df, _ = _melt_season_with_pt_gap(stake=False)
+        ind = find_ablation_periods(df, threshold_ablation=-0.0002)[0]
+        self.assertGreater(df.index[ind][-1], pd.Timestamp("2020-10-01"))
+
+    def test_ice_surface_continued_by_the_stake(self):
+        df, ice = _melt_season_with_pt_gap()
+        _, z_ice, _, _ = combine_surface_height(df.copy(), "ablation")
+        # from the start of the gap to the end of the melt, the ice surface
+        # follows the stake (here the ice, there is no snow left)
+        during = (z_ice - ice).loc["2020-08-16":"2020-08-28"].dropna()
+        self.assertGreater(len(during), 10 * 24)
+        self.assertLess((during - (z_ice - ice).loc["2020-08-14"].mean()).abs().max(), 0.05)
+
+    def test_no_offset_after_the_season_ended_on_the_stake(self):
+        # the stake and the sonic ranger are aligned to the ice surface
+        # continued by the stake: no false snow after the end of the season
+        df, ice = _melt_season_with_pt_gap()
+        df["z_surf_1"] = df["z_surf_2"] + 2.0
+        combined, z_ice, _, _ = combine_surface_height(df.copy(), "ablation")
+        autumn = (combined - z_ice.ffill()).loc["2020-09-05":"2020-09-12"]
+        self.assertLess(autumn.abs().max(), 0.15)
+
+    def test_return_of_the_transducer_after_the_season_is_not_used(self):
+        # re-installed 3 m higher two weeks after the end of the season: the
+        # alignment at the end of the season does not use it
+        df, ice = _melt_season_with_pt_gap(pt_return_step=3.0, pt_return="2020-09-12")
+        df["z_surf_1"] = df["z_surf_2"] + 2.0
+        combined, z_ice, _, _ = combine_surface_height(df.copy(), "ablation")
+        autumn = (combined - z_ice.ffill()).loc["2020-09-05":"2020-09-11"]
+        self.assertLess(autumn.abs().max(), 0.15)
+
+    def test_ice_surface_interpolated_without_stake(self):
+        df, ice, _ = _melt_season()
+        df.loc["2020-07-25":"2020-08-05", "z_ice_surf"] = np.nan
+        _, z_ice, _, _ = combine_surface_height(df.copy(), "ablation")
+        gap = z_ice.loc["2020-07-25":"2020-08-05"]
+        self.assertTrue(gap.notnull().all())
+        # linear between the two sides (the ice melts linearly then)
+        offset = (z_ice - ice).loc["2020-07-24"].mean()
+        self.assertLess((gap - ice.loc[gap.index] - offset).abs().max(), 0.05)
+
+
+class TestStakeStartingWithinTheGap(unittest.TestCase):
+    def test_joined_to_the_return_of_the_transducer_only(self):
+        index = pd.date_range("2020-07-01", "2020-08-31", freq="h")
+        ice = pd.Series(-0.05 * np.arange(len(index)) / 24, index=index)
+        z = ice.copy()
+        z[(index > "2020-07-10") & (index < "2020-08-05")] = np.nan
+        stake = (ice + 3.0).where(index >= "2020-07-25")
+        out = _fill_from_stake(z, stake)
+        # no stake at the start of the gap: not anchored there
+        self.assertTrue(out["2020-07-11":"2020-07-24"].isnull().all())
+        # the stake is joined to the return of the transducer (daily medians
+        # on both sides of the return: within one day of melt, 5 cm)
+        filled = out["2020-07-26":"2020-08-04"]
+        np.testing.assert_allclose(filled, ice["2020-07-26":"2020-08-04"], atol=0.06)
+
+
+class TestSurfaceHeightsAfterAGap(unittest.TestCase):
+    def setUp(self):
+        self.index = pd.date_range("2020-09-01", "2021-03-01", freq="h")
+        self.surface = pd.Series(0.3 * np.arange(len(self.index)) / len(self.index),
+                                 index=self.index)
+        self.no_ablation = pd.Series(False, index=self.index)
+
+    def _align(self, hs1, hs2):
+        recorder = ShiftRecorder()
+        _align_after_gaps(hs1, hs2, self.index[0] - pd.Timedelta("1D"),
+                          self.index[-1], self.no_ablation, recorder)
+        return recorder
+
+    def test_reinstalled_stake_is_aligned_to_the_boom(self):
+        hs1 = self.surface.copy()
+        hs2 = self.surface.copy()
+        hs2[(self.index > "2020-11-01") & (self.index < "2020-12-01")] = np.nan
+        hs2[self.index >= "2020-12-01"] += 0.6
+        recorder = self._align(hs1, hs2)
+        np.testing.assert_allclose(hs2["2020-12-01":], hs1["2020-12-01":], atol=0.01)
+        self.assertEqual(recorder.records[0]["variable"], "z_surf_2")
+
+    def test_boom_back_after_a_gap_is_aligned_to_the_stake(self):
+        hs1 = self.surface.copy()
+        hs2 = self.surface.copy()
+        hs1[(self.index > "2020-11-01") & (self.index < "2020-12-01")] = np.nan
+        hs1[self.index >= "2020-12-01"] -= 0.4
+        self._align(hs1, hs2)
+        np.testing.assert_allclose(hs1["2020-12-01":], hs2["2020-12-01":], atol=0.01)
+
+    def test_station_back_after_a_gap(self):
+        # both stopped: the stake is aligned to the boom when they come back
+        hs1 = self.surface.copy()
+        hs2 = self.surface.copy()
+        off = (self.index > "2020-11-01") & (self.index < "2020-12-01")
+        hs1[off] = np.nan
+        hs2[off] = np.nan
+        hs2[self.index >= "2020-12-01"] += 1.0
+        self._align(hs1, hs2)
+        np.testing.assert_allclose(hs2["2020-12-01":], hs1["2020-12-01":], atol=0.01)
+
+    def test_short_gaps_and_gaps_in_ablation_are_left(self):
+        hs1 = self.surface.copy()
+        hs2 = self.surface.copy()
+        hs2[(self.index > "2020-11-01") & (self.index < "2020-11-04")] = np.nan
+        hs2[self.index >= "2020-11-04"] += 0.6
+        recorder = self._align(hs1, hs2)
+        self.assertEqual(recorder.records, [])
+
+
+def _melt_season_dataset(pt_step_after_melt=0.0):
+    """The data of _melt_season as an ablation-site dataset (no stake). The
+    pressure transducer is shifted by ``pt_step_after_melt`` from October 10th
+    (e.g. re-installed, or frozen in and drifting)."""
+    df, _, _ = _melt_season()
+    pt = df["z_ice_surf"].copy()
+    pt.loc["2020-10-10":] += pt_step_after_melt
+    nan = np.full(len(df), np.nan)
+    boom = 2.6 - df["z_surf_1"].values
+    ds = xr.Dataset({
+        "z_boom_u": ("time", boom), "z_boom_cor_u": ("time", boom),
+        "z_stake": ("time", nan), "z_stake_cor": ("time", nan),
+        "z_pt_cor": ("time", pt.values),
+    }, coords={"time": df.index})
+    ds.attrs.update(site_type="ablation", station_id="TST")
+    return ds
+
+
+class TestIceSurfaceOnlyFromAblationPeriods(unittest.TestCase):
+    def test_pressure_transducer_is_only_returned_during_ablation(self):
+        df, _, _ = _melt_season()
+        _, z_ice, _, _ = combine_surface_height(df.copy(), "ablation")
+        self.assertTrue(z_ice.loc["2020-09-10":].isna().all())
+        self.assertTrue(z_ice.loc["2020-07-20":"2020-08-25"].notnull().all())
+
+    def test_pressure_transducer_after_the_melt_does_not_reach_the_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reference = process_surface_height(_melt_season_dataset(0.0), directory, {})
+            shifted = process_surface_height(_melt_season_dataset(-0.3), directory, {})
+        for variable in ["z_ice_surf", "z_surf_combined", "snow_height"]:
+            np.testing.assert_allclose(
+                reference[variable].values, shifted[variable].values,
+                equal_nan=True, err_msg=variable)
+
+    def test_ice_surface_keeps_its_level_under_the_snow_of_the_winter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ds = _melt_season_dataset(0.0)
+            out = process_surface_height(ds, directory, {})
+        # no snow after the melt in this season: the ice surface is the surface
+        late = out["z_ice_surf"].loc["2020-09-15":"2020-12-31"]
+        self.assertGreater(late.notnull().mean(), 0.9)
+        self.assertLess(late.max() - late.min(), 0.05)
+
+
+class TestSimpleRules(unittest.TestCase):
+    def test_surface_is_the_ice_surface_during_ablation(self):
+        df = _ablation_site("h")
+        combined, ice, _, _ = combine_surface_height(df.copy(), "ablation")
+        both = ice.notnull() & combined.notnull()
+        self.assertGreater(int(both.sum()), 0)
+        np.testing.assert_allclose(combined[both], ice[both])
+
+    def test_transducer_back_after_a_gap_is_shifted_to_the_stake(self):
+        df = _ablation_site("h")
+        gap = (df.index > "2018-10-01") & (df.index < "2019-06-20")
+        df.loc[gap, "z_ice_surf"] = np.nan
+        df.loc[df.index >= "2019-06-20", "z_ice_surf"] += 2.0
+        recorder = ShiftRecorder()
+        _, ice, _, hs2 = combine_surface_height(df.copy(), "ablation", recorder=recorder)
+        reasons = [r["reason"] for r in recorder.records if r["variable"] == "z_ice_surf"]
+        self.assertTrue(any("2019 z_ice_surf to z_surf_2 after a gap" in r for r in reasons))
+        first = ice["2019-06-20":].first_valid_index()
+        self.assertLess(abs(ice[first] - hs2[first]), 0.1)
+
+
+    def test_transducer_back_within_ablation_continues_the_stake(self):
+        # the transducer only comes back a month into the ablation period,
+        # 2 m higher: it continues the surface given by the stake before its
+        # return, without a step
+        df = _ablation_site("h")
+        gap = (df.index > "2018-10-01") & (df.index < "2019-07-20")
+        df.loc[gap, "z_ice_surf"] = np.nan
+        df.loc[df.index >= "2019-07-20", "z_ice_surf"] += 2.0
+        recorder = ShiftRecorder()
+        combined, _, _, _ = combine_surface_height(df.copy(), "ablation", recorder=recorder)
+        daily = combined.resample("D").mean()["2019-07-10":"2019-07-30"]
+        # melt of ~3 cm/day, no step at the return
+        self.assertLess(float(daily.diff().abs().max()), 0.1)
+
+    def test_transducer_drift_in_winter_is_removed(self):
+        df = _ablation_site("h")
+        df.loc[df.index >= "2019-02-01", "z_ice_surf"] += 0.4
+        recorder = ShiftRecorder()
+        _, ice, _, _ = combine_surface_height(df.copy(), "ablation", recorder=recorder)
+        shifts = [r["adjust_value"] for r in recorder.records
+                  if r["reason"] == "2019 z_ice_surf to the ice surface at the end of the previous ablation"]
+        self.assertEqual(len(shifts), 1)
+        self.assertAlmostEqual(shifts[0], -0.4, delta=0.05)
+        # the 2019 ablation starts from the ice surface left by 2018 (-2.5 m)
+        start_2019 = ice["2019-01-01":].dropna().iloc[0]
+        self.assertLess(abs(start_2019 + 2.5), 0.05)
+
+    def test_boom_is_aligned_to_stake_after_ablation(self):
+        df = _ablation_site("h")
+        recorder = ShiftRecorder()
+        _, _, hs1, hs2 = combine_surface_height(df.copy(), "ablation", recorder=recorder)
+        reasons = [r["reason"] for r in recorder.records]
+        self.assertIn("2018 z_surf_1 to z_surf_2 after ablation", reasons)
+        winter = slice("2018-10-15", "2019-03-01")
+        self.assertLess(abs(float((hs1[winter] - hs2[winter]).mean())), 0.05)
+
+    def test_winter_without_ablation(self):
+        index = pd.date_range("2018-01-01", "2019-06-01", freq="h")
+        hs1 = pd.Series(1.0, index=index)
+        hs2 = pd.Series(0.6, index=index)
+        recorder = ShiftRecorder()
+        self.assertFalse(_align_without_ablation(hs1, hs2, 2018, False, recorder))
+        self.assertTrue((hs1[:"2018-08-31"] == 1.0).all())
+        np.testing.assert_allclose(hs1["2018-09-01":], 0.6)
+        # z_surf_2 coming back after a winter without it: shifted to z_surf_1
+        hs1 = pd.Series(1.0, index=index)
+        hs2 = pd.Series(0.6, index=index)
+        self.assertFalse(_align_without_ablation(hs1, hs2, 2018, True, recorder))
+        np.testing.assert_allclose(hs2["2018-01-01":], 1.0)
+        hs2[:] = np.nan
+        self.assertTrue(_align_without_ablation(hs1, hs2, 2018, False, recorder))
 
 
 class TestShiftRecorder(unittest.TestCase):
