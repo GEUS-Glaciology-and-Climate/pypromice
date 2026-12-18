@@ -10,6 +10,7 @@ warnings.simplefilter(action="ignore", category=FutureWarning)
 import logging, os
 from pathlib import Path
 import pandas as pd
+import toml
 import xarray as xr
 from functools import reduce
 from importlib import metadata
@@ -33,6 +34,9 @@ pd.set_option("display.precision", 2)
 xr.set_options(keep_attrs=True)
 logger = logging.getLogger(__name__)
 
+# Constants of the station configuration file that are used in the processing
+STATION_CONFIG_CONSTANTS = ("lr_clear_c0", "lr_clear_c1")
+
 
 class AWS(object):
     """AWS object to load and process PROMICE AWS data"""
@@ -45,6 +49,7 @@ class AWS(object):
         magnetic_declination_file: Path | str,
         var_file=None,
         meta_file=None,
+        station_config_folder: Path | str | None = None,
     ):
         """Object initialisation
 
@@ -64,6 +69,11 @@ class AWS(object):
         meta_file: str, optional
             Metadata info file path. If not given then pypromice's
             metadata file is used. The default is None.
+        station_config_folder: Path | str, optional
+            Folder with the station configuration files. If not given then
+            "metadata/station_configurations" of the L0 repository holding
+            config_file is used ("<repository>/<raw or tx>/config/<file>").
+            The default is None.
         """
         assert os.path.isfile(config_file), "cannot find " + config_file
         assert os.path.isdir(inpath), "cannot find " + inpath
@@ -99,6 +109,22 @@ class AWS(object):
         # Load config file
         config = load_config(config_file, inpath)
         L0 = load_data_files(config)
+
+        # Add the constants of the station configuration file as attributes.
+        if station_config_folder is None:
+            station_config_folder = (Path(config_file).resolve().parents[2]
+                                     / "metadata" / "station_configurations")
+        station_config_file = (Path(station_config_folder)
+                               / f'{L0[0].attrs["station_id"]}.toml')
+        if station_config_file.is_file():
+            station_config = toml.load(station_config_file)
+            constants = {key: station_config[key]
+                         for key in STATION_CONFIG_CONSTANTS if key in station_config}
+            for dataset in L0:
+                dataset.attrs.update(constants)
+        else:
+            logger.warning(f"No station configuration file {station_config_file}. "
+                           "Using default constants.")
 
         # Load magnetic declination coefficients
         magdec_file = Path(magnetic_declination_file)

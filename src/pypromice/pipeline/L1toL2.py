@@ -162,18 +162,13 @@ def toL2(L1: xr.Dataset,
     # Determine cloud cover for on-ice stations
     if not is_bedrock:
 
-        # Selected stations have pre-defined cloud assumption coefficients
-        # TODO Ideally these will be pre-defined for all stations eventually
-        if ds.attrs["station_id"] == "KAN_M":
-            LR_overcast = 315 + 4 * ds_clean["t_u"]
-            LR_clear = 30 + 4.6e-13 * (ds_clean["t_u"] + air_temperature.T_0) ** 6
-        elif ds.attrs["station_id"] == "KAN_U":
-            LR_overcast = 305 + 4 * ds_clean["t_u"]
-            LR_clear = 220 + 3.5 * ds_clean["t_u"]
-
-        # Else, calculate cloud assumption coefficients based on default values
-        else:
-            LR_overcast, LR_clear = air_temperature.get_cloud_coefficients(ds_clean["t_u"])
+        # Site-specific clear-sky coefficients come from the station
+        # configuration file, passed along as attributes
+        LR_overcast, LR_clear = radiation.get_cloud_coefficients(
+            ds_clean["t_u"],
+            clear_c0=ds.attrs.get("lr_clear_c0", radiation.LR_CLEAR_C0),
+            clear_c1=ds.attrs.get("lr_clear_c1", radiation.LR_CLEAR_C1),
+        )
 
         ds["cc"] = radiation.calculate_cloud_coverage(ds_clean["dlr"], LR_overcast, LR_clear)
 
