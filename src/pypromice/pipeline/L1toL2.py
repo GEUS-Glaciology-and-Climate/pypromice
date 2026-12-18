@@ -44,6 +44,7 @@ def toL2(L1: xr.Dataset,
         - custom filter: gps_alt filter
         - smoothing of tilt and rot
         - calculation of rh with regard to ice in subfreezing conditions
+        - recalibration of that rh per instrument period
         - calculation of cloud coverage
         - correction of dsr and usr for tilt
         - filtering of dsr based on a theoretical TOA irradiance and grazing light
@@ -146,6 +147,25 @@ def toL2(L1: xr.Dataset,
     if hasattr(ds,"t_i"):
         if ~ds_clean["t_i"].isnull().all():
             ds["rh_i_wrt_ice_or_water"] = humidity.adjust(ds_clean["rh_i"], ds_clean["t_i"])
+
+    # Recalibrate relative humidity per instrument period. The calibrations
+    # come from the station configuration file, passed along as attributes
+    # (the instantaneous humidity uses those of the upper boom)
+    rh_calibration = ds.attrs.pop("rh_calibration", [])
+    ds["rh_u_cor"] = humidity.recalibrate(ds_clean["rh_u"], ds_clean["t_u"], rh_calibration, "u")
+    ds["rh_u_wrt_ice_or_water_cor"] = humidity.recalibrate(ds["rh_u_wrt_ice_or_water"],
+                                                           ds_clean["t_u"], rh_calibration, "u")
+
+    if ds.attrs["number_of_booms"]==2:
+        ds["rh_l_cor"] = humidity.recalibrate(ds_clean["rh_l"], ds_clean["t_l"], rh_calibration, "l")
+        ds["rh_l_wrt_ice_or_water_cor"] = humidity.recalibrate(ds["rh_l_wrt_ice_or_water"],
+                                                               ds_clean["t_l"], rh_calibration, "l")
+
+    if hasattr(ds,"t_i"):
+        if ~ds_clean["t_i"].isnull().all():
+            ds["rh_i_cor"] = humidity.recalibrate(ds_clean["rh_i"], ds_clean["t_i"], rh_calibration, "u")
+            ds["rh_i_wrt_ice_or_water_cor"] = humidity.recalibrate(ds["rh_i_wrt_ice_or_water"],
+                                                                   ds_clean["t_i"], rh_calibration, "u")
 
     # Determine surface temperature
     ds["t_surf"] = radiation.calculate_surface_temperature(ds_clean["dlr"],

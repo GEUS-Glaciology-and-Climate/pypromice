@@ -156,13 +156,16 @@ def resample_dataset(ds_h, t, completeness_thresholds=DEFAULT_COMPLETENESS_THRES
     # taking the 10 min data and using it as instantaneous values:
     is_10_minutes_timestamp = (ds_h.time.diff(dim='time') / np.timedelta64(1, 's') == 600)
     if (t == '60min') and is_10_minutes_timestamp.any():
-        cols_to_update = ['p_i', 't_i', 'rh_i', 'rh_i_wrt_ice_or_water', 'wspd_i', 'wdir_i','wspd_x_i','wspd_y_i']
-        cols_origin = ['p_u', 't_u', 'rh_u', 'rh_u_wrt_ice_or_water', 'wspd_u', 'wdir_u','wspd_x_u','wspd_y_u']
+        cols_to_update = ['p_i', 't_i', 'rh_i', 'rh_i_cor', 'rh_i_wrt_ice_or_water', 'rh_i_wrt_ice_or_water_cor', 'wspd_i', 'wdir_i','wspd_x_i','wspd_y_i']
+        cols_origin = ['p_u', 't_u', 'rh_u', 'rh_u_cor', 'rh_u_wrt_ice_or_water', 'rh_u_wrt_ice_or_water_cor', 'wspd_u', 'wdir_u','wspd_x_u','wspd_y_u']
         timestamp_10min = ds_h.time.where(is_10_minutes_timestamp, drop=True).to_index()
         timestamp_round_hour = df_resampled.index
         timestamp_to_update = timestamp_round_hour.intersection(timestamp_10min)
 
         for col, col_org in zip(cols_to_update, cols_origin):
+            if col_org not in ds_h.keys():
+                # e.g. the recalibrated humidity in a Level 2 file that predates it
+                continue
             if col not in df_resampled.columns:
                 df_resampled[col] = np.nan
 
@@ -210,6 +213,27 @@ def resample_dataset(ds_h, t, completeness_thresholds=DEFAULT_COMPLETENESS_THRES
                     # reapplying completness filter
                     df_resampled.loc[~completeness_mask[var+'_wrt_ice_or_water'],
                                      var+'_wrt_ice_or_water'] = np.nan
+
+                if var+'_cor' in df_resampled.keys():
+                    p_vap_cor = ds_h[var+'_cor'] / 100 * es_wtr
+
+                    # recalculating the good average value
+                    df_resampled[var+'_cor'] = (p_vap_cor.to_series().resample(t).mean() \
+                               / es_wtr.to_series().resample(t).mean())*100
+
+                    # reapplying completness filter
+                    df_resampled.loc[~completeness_mask[var+'_cor'], var+'_cor'] = np.nan
+
+                if var+'_wrt_ice_or_water_cor' in df_resampled.keys():
+                    p_vap_cor = ds_h[var+'_wrt_ice_or_water_cor'] / 100 * es_cor
+
+                    # recalculating the good average value
+                    df_resampled[var+'_wrt_ice_or_water_cor'] = (p_vap_cor.to_series().resample(t).mean() \
+                               / es_cor.to_series().resample(t).mean())*100
+
+                    # reapplying completness filter
+                    df_resampled.loc[~completeness_mask[var+'_wrt_ice_or_water_cor'],
+                                     var+'_wrt_ice_or_water_cor'] = np.nan
 
     # passing each variable attribute to the ressample dataset
     vals = []

@@ -35,7 +35,7 @@ xr.set_options(keep_attrs=True)
 logger = logging.getLogger(__name__)
 
 # Constants of the station configuration file that are used in the processing
-STATION_CONFIG_CONSTANTS = ("lr_clear_c0", "lr_clear_c1")
+STATION_CONFIG_CONSTANTS = ("lr_clear_c0", "lr_clear_c1", "rh_calibration")
 
 
 class AWS(object):

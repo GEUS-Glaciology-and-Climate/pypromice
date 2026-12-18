@@ -103,10 +103,13 @@ def toL3(L2,
         T_h_u = ds['t_u'].copy()                                                   # Copy for processing
         p_h_u = ds['p_u'].copy()
 
-        # Calculate specific humidity
+        # Calculate specific humidity, from the recalibrated humidity (the
+        # uncorrected one if the Level 2 file predates the recalibration)
         q_h_u = humidity.calculate_specific_humidity(ds["t_u"],
                                                      ds["p_u"],
-                                                     ds["rh_u_wrt_ice_or_water"])
+                                                     ds["rh_u_wrt_ice_or_water_cor"]
+                                                     if "rh_u_wrt_ice_or_water_cor" in ds.keys()
+                                                     else ds["rh_u_wrt_ice_or_water"])
 
         if ('wspd_u' in ds.keys()) and \
             ('t_surf' in ds.keys()) and \
@@ -139,10 +142,13 @@ def toL3(L2,
             T_h_l = ds['t_l'].copy()                                               # Copy for processing
             p_h_l = ds['p_l'].copy()
 
-            # Calculate specific humidity
+            # Calculate specific humidity, from the recalibrated humidity (the
+            # uncorrected one if the Level 2 file predates the recalibration)
             q_h_l = humidity.calculate_specific_humidity(ds["t_l"],
                                                          ds["p_l"],
-                                                         ds["rh_l_wrt_ice_or_water"])
+                                                         ds["rh_l_wrt_ice_or_water_cor"]
+                                                         if "rh_l_wrt_ice_or_water_cor" in ds.keys()
+                                                         else ds["rh_l_wrt_ice_or_water"])
 
             if ('wspd_l' in ds.keys()) and \
                 ('t_surf' in ds.keys()) and \
