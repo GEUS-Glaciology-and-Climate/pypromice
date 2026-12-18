@@ -163,6 +163,9 @@ def resample_dataset(ds_h, t, completeness_thresholds=DEFAULT_COMPLETENESS_THRES
         timestamp_to_update = timestamp_round_hour.intersection(timestamp_10min)
 
         for col, col_org in zip(cols_to_update, cols_origin):
+            if col_org not in ds_h.keys():
+                # e.g. the recalibrated humidity in a Level 2 file that predates it
+                continue
             if col not in df_resampled.columns:
                 df_resampled[col] = np.nan
 
