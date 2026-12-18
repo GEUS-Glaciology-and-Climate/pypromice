@@ -40,6 +40,10 @@ def parse_arguments_l2():
                              'flagged data (default: no flag variables)')
     parser.add_argument('--write_60min', action='store_true',
                         help='Write 60-minute resampled output')
+    parser.add_argument('--station_config_folder', default=None, type=str,
+                        help='Folder with station configuration (TOML) files '
+                             '(default: metadata/station_configurations in the '
+                             'L0 repository of the config file)')
     args = parser.parse_args()
     return args
 
@@ -56,6 +60,7 @@ def get_l2(config_file: str,
            write_60min: bool = False,
            keep_flagged_data: bool = False,
            write_qc_flags: bool = False,
+           station_config_folder: Path | str | None = None,
 ) -> AWS:
     """Process PROMICE AWS data to Level 2.
 
@@ -73,6 +78,7 @@ def get_l2(config_file: str,
         write_csv: If True, write CSV output files.
         write_10min: If True, write 10-minute resampled products.
         write_60min: If True, write 60-minute resampled products.
+        station_config_folder: Folder with station configuration files. See AWS.
 
     Returns:
         Processed AWS object containing Level 1 and Level 2 datasets.
@@ -94,20 +100,13 @@ def get_l2(config_file: str,
         else:
             raise ValueError("data_issues_path is missing. Please provide a valid path to the data issues repository")
 
-    if os.path.exists(station_path):
-        aws = AWS(config_file,
-                  station_path,
-                  data_issues_repository=data_issues_path,
-                  magnetic_declination_file=declination_path,
-                  var_file=variables,
-                  meta_file=metadata)
-    else:
-        aws = AWS(config_file,
-                  inpath,
-                  data_issues_repository=data_issues_path,
-                  magnetic_declination_file=declination_path,
-                  var_file=variables,
-                  meta_file=metadata)
+    aws = AWS(config_file,
+              station_path if os.path.exists(station_path) else inpath,
+              data_issues_repository=data_issues_path,
+              magnetic_declination_file=declination_path,
+              var_file=variables,
+              meta_file=metadata,
+              station_config_folder=station_config_folder)
 
     # Perform level 1 and 2 processing
     aws.getL1()
@@ -167,6 +166,7 @@ def main():
         args.write_60min,
         keep_flagged_data=args.keep_flagged_data,
         write_qc_flags=args.write_qc_flags,
+        station_config_folder=args.station_config_folder,
     )
 
 

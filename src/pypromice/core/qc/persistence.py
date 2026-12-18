@@ -145,9 +145,12 @@ def count_consecutive_persistent_values(
     data: pd.Series,
     max_diff: float,
 ) -> pd.Series:
-    diff = data.ffill().diff().abs()  # forward filling all NaNs!
-    mask: pd.Series = diff < max_diff
-    return get_duration_consecutive_true(mask)
+    # Only measured values are compared. Rows without a value (e.g. a row of
+    # averages only, or a row far away in time) must not count as a repeat of
+    # the previous value, nor flag the last real value before them.
+    valid = data.dropna()
+    mask: pd.Series = valid.diff().abs() < max_diff
+    return get_duration_consecutive_true(mask).reindex(data.index, fill_value=0)
 
 
 def get_duration_consecutive_true(

@@ -162,18 +162,13 @@ def toL2(L1: xr.Dataset,
     # Determine cloud cover for on-ice stations
     if not is_bedrock:
 
-        # Selected stations have pre-defined cloud assumption coefficients
-        # TODO Ideally these will be pre-defined for all stations eventually
-        if ds.attrs["station_id"] == "KAN_M":
-            LR_overcast = 315 + 4 * ds_clean["t_u"]
-            LR_clear = 30 + 4.6e-13 * (ds_clean["t_u"] + air_temperature.T_0) ** 6
-        elif ds.attrs["station_id"] == "KAN_U":
-            LR_overcast = 305 + 4 * ds_clean["t_u"]
-            LR_clear = 220 + 3.5 * ds_clean["t_u"]
-
-        # Else, calculate cloud assumption coefficients based on default values
-        else:
-            LR_overcast, LR_clear = air_temperature.get_cloud_coefficients(ds_clean["t_u"])
+        # Site-specific clear-sky coefficients come from the station
+        # configuration file, passed along as attributes
+        LR_overcast, LR_clear = radiation.get_cloud_coefficients(
+            ds_clean["t_u"],
+            clear_c0=ds.attrs.get("lr_clear_c0", radiation.LR_CLEAR_C0),
+            clear_c1=ds.attrs.get("lr_clear_c1", radiation.LR_CLEAR_C1),
+        )
 
         ds["cc"] = radiation.calculate_cloud_coverage(ds_clean["dlr"], LR_overcast, LR_clear)
 
@@ -192,9 +187,15 @@ def toL2(L1: xr.Dataset,
         lat = ds['gps_lat'].where(is_ok(ds, 'gps_lat')).mean()
         lon = ds['gps_lon'].where(is_ok(ds, 'gps_lon')).mean()
 
-    # Calculate spherical tilt
+    # Deviation of the measured station heading (rot_true) from the nominal
+    # orientation, where the boom, anemometer box and radiometer point to
+    # true south. 0 when no compass is available.
+    rot_offset = station_pose.calculate_rotation_offset(ds_clean['rot_true'])
+
+    # Calculate spherical tilt, with the tilt azimuth rotated by rot_offset
     phi_sensor_rad, theta_sensor_rad = station_pose.calculate_spherical_tilt(ds['tilt_x'],
-                                                                             ds['tilt_y'])
+                                                                             ds['tilt_y'],
+                                                                             rot_offset)
 
     # Determine station position relative to sun
     doy = ds['time'].dt.dayofyear
@@ -271,19 +272,23 @@ def toL2(L1: xr.Dataset,
             ds["rainfall_l"] = precipitation.get_rainfall_per_timestep(ds["precip_l"].where(is_ok(ds, "precip_l")), ds_clean["t_l"])
             ds["rainfall_cor_l"] = precipitation.correct_rainfall_undercatch(ds["rainfall_l"], ds_clean["wspd_l"])
 
-    # Calculate directional wind speed for upper boom
+    # Correct wind direction for station rotation and
+    # calculate directional wind speed for upper boom
     ds['wdir_u'] = wind.filter_wind_direction(ds_clean['wdir_u'], ds_clean['wspd_u'])
+    ds['wdir_u'] = wind.correct_wind_direction(ds['wdir_u'], rot_offset)
     ds['wspd_x_u'], ds['wspd_y_u'] = wind.calculate_directional_wind_speed(ds_clean['wspd_u'], ds['wdir_u'])
 
     # Calculate directional wind speed for lower boom
     if ds.attrs['number_of_booms'] == 2:
         ds['wdir_l'] = wind.filter_wind_direction(ds_clean['wdir_l'], ds_clean['wspd_l'])
+        ds['wdir_l'] = wind.correct_wind_direction(ds['wdir_l'], rot_offset)
         ds['wspd_x_l'], ds['wspd_y_l'] = wind.calculate_directional_wind_speed(ds_clean['wspd_l'], ds['wdir_l'])
 
     # Calculate directional wind speed for instantaneous measurements
     if hasattr(ds, 'wdir_i'):
         if ~ds_clean['wdir_i'].isnull().all() and ~ds_clean['wspd_i'].isnull().all():
             ds['wdir_i'] = wind.filter_wind_direction(ds_clean['wdir_i'], ds_clean['wspd_i'])
+            ds['wdir_i'] = wind.correct_wind_direction(ds['wdir_i'], rot_offset)
             ds['wspd_x_i'], ds['wspd_y_i'] = wind.calculate_directional_wind_speed(ds_clean['wspd_i'], ds['wdir_i'])
 
     # Clip values (i.e. threshold filtering)

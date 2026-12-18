@@ -13,7 +13,10 @@ from pypromice.core.variables.radiation import (
     correct_sr,
     calculate_albedo,
     calculate_correction_factor,
-    calculate_TOA
+    calculate_TOA,
+    LR_CLEAR_T_MIN,
+    LR_MIN_SEPARATION,
+    get_cloud_coefficients
 )
 
 class TestRadiationConversions(unittest.TestCase):
@@ -213,6 +216,81 @@ class TestShortwaveRadiation(unittest.TestCase):
         )
         self.assertTrue(np.all(np.isfinite(CorFac4.values)))
         self.assertTrue((CorFac4.values > 0).all())
+
+
+
+class TestCloudCoefficients(unittest.TestCase):
+
+    def setUp(self):
+        self.time = pd.date_range("2025-08-01", periods=5, freq="h")
+        self.temp = xr.DataArray([0.0, 10.0, 20.0, -5.0, np.nan],
+                                 coords=[("time", self.time)])
+
+    def test_output_types_and_shape(self):
+        LR_overcast, LR_clear = get_cloud_coefficients(self.temp)
+        self.assertIsInstance(LR_overcast, xr.DataArray)
+        self.assertIsInstance(LR_clear, xr.DataArray)
+        # Output should have same shape as input
+        self.assertEqual(LR_overcast.shape, self.temp.shape)
+        self.assertEqual(LR_clear.shape, self.temp.shape)
+
+    def test_values_positive_or_nan(self):
+        LR_overcast, LR_clear = get_cloud_coefficients(self.temp)
+        # Values must be positive or NaN if input was NaN
+        for val, t in zip(LR_overcast.values, self.temp.values):
+            if np.isnan(t):
+                self.assertTrue(np.isnan(val))
+            else:
+                self.assertGreater(val, 0)
+        for val, t in zip(LR_clear.values, self.temp.values):
+            if np.isnan(t):
+                self.assertTrue(np.isnan(val))
+            else:
+                self.assertGreater(val, 0)
+
+    def test_monotonic_increase_with_temp(self):
+        # Overcast and clear radiation should increase with temperature
+        temps = xr.DataArray([0, 5, 10, 15, 20])
+        LR_overcast, LR_clear = get_cloud_coefficients(temps)
+        self.assertTrue(np.all(np.diff(LR_overcast.values) > 0))
+        self.assertTrue(np.all(np.diff(LR_clear.values) > 0))
+
+    def test_extreme_cold(self):
+        # Extremely low temperature (-50°C)
+        temp = xr.DataArray([-50.0])
+        LR_overcast, LR_clear = get_cloud_coefficients(temp)
+        self.assertGreater(LR_overcast.item(), 0)
+        self.assertGreater(LR_clear.item(), 0)
+
+    def test_zero_temperature(self):
+        # Check zero degrees Celsius
+        temp = xr.DataArray([0.0])
+        LR_overcast, LR_clear = get_cloud_coefficients(temp)
+        self.assertGreater(LR_overcast.item(), 0)
+        self.assertGreater(LR_clear.item(), 0)
+
+    def test_site_specific_clear_sky(self):
+        # DY2 coefficients at -20 degC
+        temp = xr.DataArray([-20.0])
+        LR_overcast, LR_clear = get_cloud_coefficients(temp, -90.02, -1.211)
+        black_body = 5.67e-8 * 253.15 ** 4
+        self.assertAlmostEqual(LR_overcast.item(), black_body - 4.0)
+        self.assertAlmostEqual(LR_clear.item(), black_body - 90.02 + 1.211 * 20)
+
+    def test_clear_emissivity_held_when_cold(self):
+        temp = xr.DataArray([LR_CLEAR_T_MIN, -45.0, -60.0, np.nan])
+        _, LR_clear = get_cloud_coefficients(temp, -90.02, -1.211)
+        emissivity = LR_clear / (5.67e-8 * (temp + 273.15) ** 4)
+        black_body_min = 5.67e-8 * (LR_CLEAR_T_MIN + 273.15) ** 4
+        expected = 1 + (-90.02 - 1.211 * LR_CLEAR_T_MIN) / black_body_min
+        np.testing.assert_allclose(emissivity.values[:3], expected)
+        self.assertTrue(np.isnan(LR_clear.values[3]))
+
+    def test_end_members_do_not_cross(self):
+        # a clear-sky offset above the overcast one is limited
+        temp = xr.DataArray([-10.0])
+        LR_overcast, LR_clear = get_cloud_coefficients(temp, 10.0, 0.0)
+        self.assertAlmostEqual((LR_overcast - LR_clear).item(), LR_MIN_SEPARATION)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ __all__ = ["convert_sr",
            "calculate_albedo",
            "calculate_surface_temperature",
            "calculate_cloud_coverage",
+           "get_cloud_coefficients",
            "calculate_TOA"]
 
 import xarray as xr
@@ -16,6 +17,20 @@ from pypromice.core.resampling import classify_timestamp_durations
 T_0=273.15                  # degrees Celsius to Kelvin conversion
 deg2rad = np.pi / 180       # Degrees to radians conversion
 emissivity=0.97
+SIGMA = 5.67e-8             # Stefan-Boltzmann constant (W m-2 K-4)
+
+# Longwave end members used for cloud cover, as offsets from black body emission
+# at air temperature t (degC): SIGMA * (t + T_0)**4 + c0 + c1 * t
+# The clear-sky values are the fit shared by all stations, used where the station
+# configuration has no site-specific lr_clear_c0 and lr_clear_c1.
+LR_CLEAR_C0 = -81.3         # W m-2
+LR_CLEAR_C1 = -0.60         # W m-2 K-1
+LR_OVERCAST_C0 = -4.0       # W m-2
+LR_OVERCAST_C1 = 0.0        # W m-2 K-1
+LR_MIN_SEPARATION = 20.0    # minimum overcast minus clear-sky (W m-2)
+# Colder than this, the clear-sky effective emissivity is held constant: there are
+# too few hours to separate clear from overcast sky to constrain the linear fit
+LR_CLEAR_T_MIN = -30.0      # degC
 
 def convert_sr(sr: xr.DataArray,
                sr_eng_coef: float) -> xr.DataArray:
@@ -58,7 +73,7 @@ def convert_lr(lr: xr.DataArray,
     xr.DataArray
         Converted shortwave measurements
     """
-    return ((lr * 10) / lr_eng_coef) + 5.67e-8 * (t_rad + T_0) **4
+    return ((lr * 10) / lr_eng_coef) + SIGMA * (t_rad + T_0) **4
 
 def filter_sr(dsr: xr.DataArray,
               usr: xr.DataArray,
@@ -364,22 +379,59 @@ def calculate_correction_factor(phi_sensor_rad: xr.DataArray,
     return CorFac_all.where(theta_sensor_rad.notnull())
 
 
+def get_cloud_coefficients(temp: xr.DataArray,
+                           clear_c0: float = LR_CLEAR_C0,
+                           clear_c1: float = LR_CLEAR_C1,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """Get the overcast and clear-sky downwelling longwave radiation expected
+    at a given air temperature, as offsets from black body emission.
+
+    Parameters
+    ----------
+    temp : xr.DataArray
+        Air temperature (degC)
+    clear_c0 : float, optional
+        Clear-sky offset from black body emission at 0 degC (W m-2)
+    clear_c1 : float, optional
+        Change of the clear-sky offset with air temperature (W m-2 K-1)
+
+    Returns
+    -------
+    LR_overcast : xr.DataArray
+        Downwelling longwave radiation under overcast sky (W m-2)
+    LR_clear : xr.DataArray
+        Downwelling longwave radiation under clear sky (W m-2). Below
+        LR_CLEAR_T_MIN it keeps the fraction of black body emission that it has
+        at that temperature. It is kept at least LR_MIN_SEPARATION below
+        LR_overcast.
+    """
+    black_body = SIGMA * (temp + T_0) ** 4
+    LR_overcast = black_body + LR_OVERCAST_C0 + LR_OVERCAST_C1 * temp
+    # below LR_CLEAR_T_MIN the offset scales with black body emission
+    black_body_min = SIGMA * (LR_CLEAR_T_MIN + T_0) ** 4
+    clear_offset = ((clear_c0 + clear_c1 * np.maximum(temp, LR_CLEAR_T_MIN))
+                    * np.minimum(black_body / black_body_min, 1))
+    LR_clear = np.minimum(black_body + clear_offset,
+                          LR_overcast - LR_MIN_SEPARATION)
+    return LR_overcast, LR_clear
+
+
 def calculate_cloud_coverage(dlr: xr.DataArray,
                              LR_overcast: xr.DataArray,
                              LR_clear: xr.DataArray
 ) -> xr.DataArray:
     """Calculate cloud cover using downwelling longwave radiation and the
-    overcast and clear cloud assumptions from Swinbank (1963) which are
-    derived from air temperature.
+    values expected under overcast and clear sky, which are derived from air
+    temperature (see get_cloud_coefficients).
 
     Parameters
     ----------
     dlr : xr.DataArray
         Downwelling longwave radiation, with array of same length as T and T_0
     LR_overcast : xr.DataArray
-        Cloud overcast assumption, from Swinbank (1963)
+        Downwelling longwave radiation under overcast sky
     LR_clear : xr.DataArray
-        Cloud clear assumption, from Swinbank (1963)
+        Downwelling longwave radiation under clear sky
 
     Returns
     -------
@@ -410,5 +462,5 @@ def calculate_surface_temperature(dlr: xr.DataArray,
     xr.DataArray
         Calculated surface temperature
     """
-    t_surf = ((ulr - (1 - emissivity) * dlr) / emissivity / 5.67e-8)**0.25 - T_0
+    t_surf = ((ulr - (1 - emissivity) * dlr) / emissivity / SIGMA)**0.25 - T_0
     return t_surf
