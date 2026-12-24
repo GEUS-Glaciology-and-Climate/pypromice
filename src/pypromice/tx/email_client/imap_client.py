@@ -106,28 +106,25 @@ class IMAPClient(BaseMailClient):
             # imaplib returns tuples mixed with trailing separators / end markers
             fetch_items = [item for item in data if isinstance(item, tuple)]
 
-            if len(fetch_items) != len(chunk):
-                raise RuntimeError(
-                    f"Expected {len(chunk)} fetched messages, got {len(fetch_items)}"
-                )
-
-            for expected_uid, mail_data in zip(chunk, fetch_items):
-                header_bytes, message_bytes = mail_data
-
+            # Servers such as Gmail don't return FETCH responses in the requested
+            # order, so match each message to its UID from the response header.
+            messages = {}
+            for header_bytes, message_bytes in fetch_items:
                 m = UID_RE.search(header_bytes)
                 if not m:
                     raise RuntimeError(
                         f"Could not parse UID from FETCH response: {header_bytes!r}"
                     )
+                messages[int(m.group(1))] = message_bytes
 
-                actual_uid = int(m.group(1))
-                if actual_uid != expected_uid:
-                    raise RuntimeError(
-                        f"UID mismatch: requested {expected_uid}, got {actual_uid}. "
-                        f"Raw response: {header_bytes!r}"
-                    )
+            missing = [uid for uid in chunk if uid not in messages]
+            if missing:
+                raise RuntimeError(
+                    f"The server returned no message for UID(s) {missing}"
+                )
 
-                yield actual_uid, email.message_from_bytes(message_bytes)
+            for uid in chunk:
+                yield uid, email.message_from_bytes(messages[uid])
 
     def _imap_search_uids(self, search_string: str) -> List[str]:
         status, data = self.mail_server.uid("search", None, search_string)

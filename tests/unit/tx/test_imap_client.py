@@ -49,6 +49,34 @@ def test_fetch_mails(imap_client, mock_imap):
     assert isinstance(mails[0], tuple)
     assert isinstance(mails[0][1], Message)
 
+def test_fetch_mails_matches_responses_to_uids_in_any_order(imap_client, mock_imap):
+    # Gmail doesn't return FETCH responses in the requested order (#404)
+    mock_imap.uid.return_value = (
+        "OK",
+        [
+            (b"2 (UID 7 RFC822 {16}", b"Subject: second\n\n"),
+            b")",
+            (b"1 (UID 5 RFC822 {15}", b"Subject: first\n\n"),
+            b")",
+        ],
+    )
+
+    mails = list(imap_client.fetch_mails([5, 7]))
+
+    assert [uid for uid, _ in mails] == [5, 7]
+    assert [message["Subject"] for _, message in mails] == ["first", "second"]
+
+
+def test_fetch_mails_names_the_uids_the_server_left_out(imap_client, mock_imap):
+    mock_imap.uid.return_value = (
+        "OK",
+        [(b"1 (UID 5 RFC822 {15}", b"Subject: first\n\n"), b")"],
+    )
+
+    with pytest.raises(RuntimeError, match=r"\[7, 9\]"):
+        list(imap_client.fetch_mails([5, 7, 9]))
+
+
 def test_iter_messages_since():
     imap_client = Mock(spec_set=IMAPClient)
     imap_client.new_uids.return_value = [2, 3]
