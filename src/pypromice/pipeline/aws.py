@@ -105,9 +105,15 @@ class AWS(object):
         self.magdec_configs = load_magdec_config(magdec_file)
 
         self.L0 = []
-        for l in L0:
-            n = write.getColNames(self.vars, l)
-            self.L0.append(utilities.popCols(l, n))
+        for dataset in L0:
+            if dataset.sizes["time"] == 0:
+                logger.warning("Skipping empty L0 file %s", dataset.attrs["filename"])
+                continue
+            n = write.getColNames(self.vars, dataset)
+            self.L0.append(utilities.popCols(dataset, n))
+
+        if not self.L0:
+            raise ValueError(f"No L0 observations found for {config_file}")
 
         formats = {dataset.attrs["format"].lower() for dataset in self.L0}
         if "raw" in formats:

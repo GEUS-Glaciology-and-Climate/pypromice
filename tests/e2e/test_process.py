@@ -62,6 +62,32 @@ class TestProcess(unittest.TestCase):
         self.assertTrue(d.attrs["station_id"] == "TEST")
         self.assertIsInstance(d.attrs["references"], str)
 
+    def test_empty_l0_file_does_not_set_station_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "test_raw1.txt"
+            raw.touch()
+            stm = Path(tmp) / "test_raw_SlimTableMem1.txt"
+            stm.write_bytes((TEST_DATA_ROOT_PATH / stm.name).read_bytes())
+
+            station = AWS(
+                TEST_CONFIG_PATH, tmp, TEST_DATA_ROOT_PATH / "data_issues", TEST_MAGDEC_PATH
+            )
+            station.getL1()
+
+            self.assertEqual(station.L1A.attrs["format"], "STM")
+            self.assertEqual(station.L1A.attrs["filename"], stm.name)
+            self.assertGreater(station.L1A.sizes["time"], 0)
+
+    def test_no_l0_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("test_raw1.txt", "test_raw_SlimTableMem1.txt"):
+                (Path(tmp) / name).touch()
+
+            with self.assertRaisesRegex(ValueError, "No L0 observations"):
+                AWS(
+                    TEST_CONFIG_PATH, tmp, TEST_DATA_ROOT_PATH / "data_issues", TEST_MAGDEC_PATH
+                )
+
     def test_l0_to_l3(self):
         """Test L0 to L3 processing"""
         pAWS = AWS(
