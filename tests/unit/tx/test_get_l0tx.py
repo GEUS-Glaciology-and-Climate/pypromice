@@ -17,7 +17,8 @@ def mock_L0tx():
         mock.return_value = mock_instance
         yield mock_instance
 
-def test_fetch_transmission_data(mock_L0tx):
+@pytest.mark.parametrize("modem", ["FOO_L_10042010", "FOO_L_10042010_1"])
+def test_fetch_transmission_data(mock_L0tx, modem):
     # Prepare mocks for mail clients and message parsing (L0tx)
     uid = Mock()
     mail_client = Mock(spec_set=BaseMailClient)
@@ -27,11 +28,14 @@ def test_fetch_transmission_data(mock_L0tx):
         'date': ["Thu, 11 Dec 2025 14:30:00 CET"],
     }[arg]
     mail_client.iter_messages_since.return_value = [(1, message)]
+    window = [
+        datetime.datetime(2025, 12, 1, tzinfo=datetime.timezone.utc),
+        datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc),
+    ]
     aws_modem_configurations = {
-        'FOO_L_10042010': [
-            datetime.datetime(2025,12,1),
-            datetime.datetime(2026,12,2),
-            ]
+        modem: window,
+        "BAR_100420100_1": window,  # longer modem ID
+        "BAZ_10042010_98765432_1": window,  # digits in the station name
     }
     mock_L0tx.msg = '1,2,3,4'
     mock_L0tx.getEmailBody.return_value = ['']
@@ -49,6 +53,6 @@ def test_fetch_transmission_data(mock_L0tx):
             aws_modem_configurations=aws_modem_configurations
         )
 
-        expected_output_path = output_path / 'FOO_L_10042010a_flag.txt'
-        assert expected_output_path.exists()
+        expected_output_path = output_path / f"{modem}a_flag.txt"
+        assert list(output_path.iterdir()) == [expected_output_path]
         assert expected_output_path.read_text() == '1,2,3,4\n'

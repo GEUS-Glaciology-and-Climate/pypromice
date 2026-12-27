@@ -137,7 +137,11 @@ def fetch_transmission_data(
         matched_any = False
 
         for k, v in aws_modem_configurations.items():
-            if imei not in k:
+            # Split <station>_<IMEI>_<deployment> from the right since station
+            # names can contain underscores. Also accept <station>_<IMEI>.
+            parts = k.rsplit("_", 2)
+            modem = parts[1] if len(parts) == 3 and parts[1].isdigit() else parts[-1]
+            if imei != modem:
                 continue
             if not (v[0] < d < v[1]):
                 continue
